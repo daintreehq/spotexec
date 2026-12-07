@@ -229,6 +229,7 @@ If you'd rather not have commands rewritten, skip the hook and tell your agents 
 | [Coding agents](docs/agents.md) | What agents see, `--same-slot`, NDJSON events, the Claude Code hook. |
 | [Toolchains&nbsp;and&nbsp;caches](docs/environments.md) | Project containers, the dependency cache, baked images. |
 | [Scaling](docs/scaling.md) | Keeping the pool small, what each VM costs, slots, queueing, sharding, CPU sizing and warm pools. The [pool design](docs/POOL.md) has the scheduling details. |
+| [GitHub Actions](docs/github-actions.md) | Running `sx` from CI jobs: a shared CI identity, OIDC access to AWS, the workflow, and how many pull requests share one pool. |
 | [Configuration](docs/configuration.md) | Every key in `config.toml` and `.spotexec.toml`. |
 | [Troubleshooting](docs/troubleshooting.md) | Error codes and what to do about them. |
 | [Commands and files](docs/reference.md) | Every command, and every file spotexec reads or writes. |
