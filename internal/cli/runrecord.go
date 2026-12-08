@@ -209,28 +209,26 @@ func (r *recorder) reporter(rep ui.Reporter) ui.Reporter {
 }
 
 // recordArgs is what a record keeps of args: the list itself when it is
-// valid UTF-8 (JSON would change other bytes) and fits recordArgsMax, and
-// always their count and SHA-256, so identical runs match.
+// valid UTF-8 (JSON would change other bytes) and its value in the record
+// takes at most recordArgsMax bytes, and always their count and SHA-256,
+// so identical runs match.
 func recordArgs(args []string) (kept []string, n int, sum string) {
 	h := sha256.New()
-	fits := true
-	size := 2 // []
+	valid := true
 	for _, a := range args {
 		h.Write([]byte(a))
 		h.Write([]byte{0})
-		if !utf8.ValidString(a) {
-			fits = false
-		}
-		if fits {
-			b, _ := json.Marshal(a)
-			size += len(b) + 6 // ",\n    " as the record indents it
-			fits = size <= recordArgsMax
-		}
+		valid = valid && utf8.ValidString(a)
 	}
-	if fits && len(args) > 0 {
-		kept = append([]string(nil), args...)
+	sum = hex.EncodeToString(h.Sum(nil))
+	if len(args) == 0 || !valid {
+		return nil, len(args), sum
 	}
-	return kept, len(args), hex.EncodeToString(h.Sum(nil))
+	// As save indents it, a field of the record.
+	if b, err := json.MarshalIndent(args, "  ", "  "); err != nil || len(b) > recordArgsMax {
+		return nil, len(args), sum
+	}
+	return append([]string(nil), args...), len(args), sum
 }
 
 // commands records the shell lines prepared for every part of the

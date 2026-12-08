@@ -230,21 +230,59 @@ func TestRecordKeepsTaskArguments(t *testing.T) {
 		files = append(files, fmt.Sprintf("tests/unit/some-feature-%02d.test.ts", i))
 	}
 	files = append(files, "", "has space.ts", "tests/unit/zz-the-last-one.test.ts")
-	run := func(args ...string) runRecord {
+	run := func(name string, args ...string) (runRecord, string) {
 		t.Helper()
 		state := t.TempDir()
 		t.Setenv("SPOTEXEC_STATE_DIR", state)
-		if code, stderr := runMain(t, "sx", append([]string{"-C", dir, "--queue-timeout", "5s"}, args...)...); code != client.ExitInfra {
+		if code, stderr := runMain(t, name, args...); code != client.ExitInfra {
 			t.Fatalf("exit %d, stderr %q", code, stderr)
 		}
-		recs, _ := records(t, state)
+		recs, raw := records(t, state)
 		if len(recs) != 1 {
 			t.Fatalf("%d records, want 1", len(recs))
 		}
-		return recs[0]
+		return recs[0], raw[0]
+	}
+	sx := func(args ...string) (runRecord, string) {
+		t.Helper()
+		return run("sx", append([]string{"-C", dir, "--queue-timeout", "5s"}, args...)...)
+	}
+	// want is what a record of task name given args should hash: each
+	// part's shell line, and all of them with their labels.
+	want := func(name string, args []string) (map[string]string, string) {
+		t.Helper()
+		l, err := load(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sums := map[string]string{}
+		var labels, lines []string
+		for _, pt := range taskParts(l.cfg.Project, name, args) {
+			line := pt.spec(l).command
+			sum := sha256.Sum256([]byte(line))
+			sums[pt.label] = hex.EncodeToString(sum[:])
+			labels, lines = append(labels, pt.label), append(lines, line)
+		}
+		return sums, commandsSum(labels, lines)
+	}
+	check := func(r runRecord, name string, args []string) {
+		t.Helper()
+		sums, all := want(name, args)
+		if r.CommandsSHA256 != all || len(r.Parts) != len(sums) {
+			t.Errorf("commands_sha256 %s, want %s; %d parts", r.CommandsSHA256, all, len(r.Parts))
+		}
+		for _, p := range r.Parts {
+			label := p.Name
+			if label == "" {
+				label = name
+			}
+			if p.CommandSHA256 != sums[label] {
+				t.Errorf("part %q: command_sha256 %s, want %s", label, p.CommandSHA256, sums[label])
+			}
+		}
 	}
 
-	r := run(append([]string{"t"}, files...)...)
+	r, _ := sx(append([]string{"t"}, files...)...)
 	if r.Task != "t" || !reflect.DeepEqual(r.Args, files) || r.ArgsCount != len(files) || r.ArgsSHA256 != argsSum(files) {
 		t.Fatalf("task %q, %d args (count %d), sum %s", r.Task, len(r.Args), r.ArgsCount, r.ArgsSHA256)
 	}
@@ -252,76 +290,112 @@ func TestRecordKeepsTaskArguments(t *testing.T) {
 		t.Fatalf("parts: %+v", r.Parts)
 	}
 	for _, p := range r.Parts {
-		if len(p.Command) > recordTextMax || !strings.HasSuffix(p.Command, "…") || len(p.CommandSHA256) != 64 {
-			t.Errorf("part %s: command %d bytes, sum %q", p.Name, len(p.Command), p.CommandSHA256)
+		if len(p.Command) > recordTextMax || !strings.HasSuffix(p.Command, "…") {
+			t.Errorf("part %s: command %d bytes", p.Name, len(p.Command))
 		}
 	}
-	if len(r.CommandsSHA256) != 64 {
-		t.Errorf("commands_sha256 %q", r.CommandsSHA256)
-	}
+	check(r, "t", files)
 
-	// The same arguments to a task whose command changed: the arguments
-	// match, the commands don't.
-	if err := os.WriteFile(filepath.Join(dir, ".spotexec.toml"), []byte(task("go test -race")), 0o644); err != nil {
+	// The same arguments to a task whose command changed past what people
+	// are shown, by the same number of bytes: the arguments match, the
+	// commands don't.
+	if err := os.WriteFile(filepath.Join(dir, ".spotexec.toml"), []byte(task("go tset")), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	r2 := run(append([]string{"t"}, files...)...)
-	if r2.ArgsSHA256 != r.ArgsSHA256 || r2.ArgsCount != r.ArgsCount || r2.CommandsSHA256 == r.CommandsSHA256 || r2.CommandsSHA256 == "" {
+	r2, _ := sx(append([]string{"t"}, files...)...)
+	if r2.ArgsSHA256 != r.ArgsSHA256 || r2.ArgsCount != r.ArgsCount || r2.CommandsSHA256 == r.CommandsSHA256 {
 		t.Errorf("same arguments, sums %s and %s, commands %s and %s", r.ArgsSHA256, r2.ArgsSHA256, r.CommandsSHA256, r2.CommandsSHA256)
 	}
-	sums := map[string]bool{r.Parts[0].CommandSHA256: true, r.Parts[1].CommandSHA256: true}
-	for _, p := range r2.Parts {
-		if sums[p.CommandSHA256] {
-			t.Errorf("part %s: a changed command kept its sum", p.Name)
+	check(r2, "t", files)
+	for i := range r2.Parts {
+		for j := range r.Parts {
+			if r2.Parts[i].CommandSHA256 == r.Parts[j].CommandSHA256 {
+				t.Errorf("part %s: a changed command kept its sum", r2.Parts[i].Name)
+			}
 		}
 	}
 
-	// A plain task names itself; a command's arguments are the command.
-	if r := run("p", "a b", "c"); r.Task != "p" || !reflect.DeepEqual(r.Args, []string{"a b", "c"}) || len(r.Parts) != 1 || r.Parts[0].CommandSHA256 == "" {
+	// A plain task names itself; a command's arguments are the command,
+	// given to sx or to spotexec run.
+	if r, _ := sx("p", "a b", "c\nd"); r.Task != "p" || !reflect.DeepEqual(r.Args, []string{"a b", "c\nd"}) {
 		t.Errorf("plain task: %+v", r)
+	} else {
+		check(r, "p", []string{"a b", "c\nd"})
 	}
-	if r := run("--", "true", "x"); r.Task != "" || !reflect.DeepEqual(r.Args, []string{"true", "x"}) || r.ArgsCount != 2 {
+	if r, _ := sx("--", "true", "x"); r.Task != "" || !reflect.DeepEqual(r.Args, []string{"true", "x"}) || r.ArgsCount != 2 || len(r.CommandsSHA256) != 64 || r.Parts[0].CommandSHA256 == "" {
 		t.Errorf("command: %+v", r)
 	}
-	if r := run("p"); r.Args != nil || r.ArgsCount != 0 || r.ArgsSHA256 != argsSum(nil) {
-		t.Errorf("no arguments: %+v", r)
+	if r, _ := run("spotexec", "run", "-C", dir, "--queue-timeout", "5s", "--", "true", "y"); !reflect.DeepEqual(r.Args, []string{"true", "y"}) || r.ArgsSHA256 != argsSum([]string{"true", "y"}) {
+		t.Errorf("spotexec run: %+v", r)
+	}
+	// No arguments: a count of 0, and no list. A sync has no command either.
+	for _, c := range [][]string{{"sx", "-C", dir, "--queue-timeout", "5s", "p"}, {"spotexec", "sync", "-C", dir, "--queue-timeout", "5s"}} {
+		r, raw := run(c[0], c[1:]...)
+		if r.ArgsSHA256 != argsSum(nil) || !strings.Contains(raw, `"args_count": 0,`) || strings.Contains(raw, `"args":`) {
+			t.Errorf("%v: %s", c, raw)
+		}
+		if hashed := strings.Contains(raw, "command_sha256") && strings.Contains(raw, "commands_sha256"); hashed != (c[0] == "sx") {
+			t.Errorf("%v: command hashes %v:\n%s", c, hashed, raw)
+		}
 	}
 }
 
 func TestRecordArgsBounds(t *testing.T) {
-	big := make([]string, 4000)
-	for i := range big {
-		big[i] = fmt.Sprintf("tests/unit/file-%04d.test.ts", i) // ~120 KB
+	// One argument takes 12 bytes more than itself in the record
+	// ("[\n    \"…\"\n  ]"); a quote takes two.
+	long := func(n int, c string) []string { return []string{strings.Repeat(c, n)} }
+	var many []string
+	for i := 0; i < 2000; i++ {
+		many = append(many, fmt.Sprintf("tests/unit/file-%04d.test.ts", i))
 	}
-	bad := []string{"ok", "caf\xe9.ts"}
 	for _, c := range []struct {
 		name string
 		args []string
 		kept bool
 	}{
 		{"none", nil, false},
-		{"some", []string{"a", "", "b c"}, true},
-		{"too many", big, false},
-		{"just fits", big[:1500], true},
-		{"not UTF-8", bad, false},
+		{"empty", []string{""}, true},
+		{"some", []string{"a", "", "b c", "d\ne"}, true},
+		{"fits", long(recordArgsMax-12, "x"), true},
+		{"a byte over", long(recordArgsMax-11, "x"), false},
+		{"escaped, fits", long((recordArgsMax-12)/2, `"`), true},
+		{"escaped, over", long((recordArgsMax-12)/2+1, `"`), false},
+		{"many", many, false},
+		{"not UTF-8", []string{"ok", "caf\xe9.ts"}, false},
 	} {
 		kept, n, sum := recordArgs(c.args)
 		if n != len(c.args) || sum != argsSum(c.args) || (kept != nil) != c.kept || (c.kept && !reflect.DeepEqual(kept, c.args)) {
 			t.Errorf("%s: kept %d, count %d, sum %s", c.name, len(kept), n, sum)
 		}
+		// Kept, the list takes no more than the budget in the record.
+		r := newRecorder(nil, "t", c.args)
+		b, err := json.MarshalIndent(&r.rec, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.kept && len(b) < recordArgsMax && len(c.args[0]) > 1000 {
+			t.Errorf("%s: record is %d bytes, smaller than its list", c.name, len(b))
+		}
+		if r.rec.ArgsCount != len(c.args) || (r.rec.Args != nil) != c.kept {
+			t.Errorf("%s: record has %d of %d", c.name, len(r.rec.Args), r.rec.ArgsCount)
+		}
 	}
-	// Labels and lines can't run together, and a sync has no command.
+	// Labels and lines can't run together, and every part's label and line
+	// count, the last one's too; a sync has no command.
+	sum := commandsSum([]string{"a", "b"}, []string{"x", "y"})
+	for _, other := range []string{
+		commandsSum([]string{"a"}, []string{"x"}),
+		commandsSum([]string{"a", "c"}, []string{"x", "y"}),
+		commandsSum([]string{"a", "b"}, []string{"x", "z"}),
+		commandsSum([]string{"b", "a"}, []string{"y", "x"}),
+		commandsSum([]string{"ab"}, []string{"xy"}),
+	} {
+		if other == sum {
+			t.Error("commandsSum missed a change")
+		}
+	}
 	if commandsSum([]string{"a"}, []string{"bc"}) == commandsSum([]string{"ab"}, []string{"c"}) || commandsSum([]string{""}, []string{""}) != "" {
 		t.Error("commandsSum")
-	}
-	// What the record holds stays within its budget.
-	r := newRecorder(nil, "t", big[:1500])
-	b, err := json.MarshalIndent(&r.rec, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(b) > recordArgsMax+1024 {
-		t.Errorf("record is %d bytes", len(b))
 	}
 }
 
