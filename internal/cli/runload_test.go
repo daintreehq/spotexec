@@ -45,11 +45,11 @@ func TestPartLinesNameAnOversubscribedVM(t *testing.T) {
 func TestRecordKeepsResources(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("SPOTEXEC_STATE_DIR", state)
-	r := newRecorder(&client.Workspace{Root: "/w"}, "unit")
+	r := newRecorder(&client.Workspace{Root: "/w"}, "unit", nil)
 	r.now = fixedClock()
 	base, _ := ui.New(ui.ModeQuiet, os.Stderr, "")
-	p1, _ := r.part(base, "unit 1/2", "go test")
-	p2, _ := r.part(base, "unit 2/2", "go test")
+	p1, _ := r.part(base, "unit 1/2", "go test", "go test")
+	p2, _ := r.part(base, "unit 2/2", "go test", "go test")
 	r.end(p1, client.Result{Runner: "aws", Slot: 1, TimedOut: true, ExitCode: 124, Resources: busyVM()}, nil, 124, partFailed, false)
 	r.end(p2, client.Result{Resources: busyVM()}, nil, 0, partPassed, true)
 	r.finish(124)
@@ -82,11 +82,11 @@ func TestWarningFieldsSurviveTheReporterStack(t *testing.T) {
 		t.Fatal(err)
 	}
 	base, _ := ui.New(ui.ModeJSON, w, "")
-	r := newRecorder(&client.Workspace{Root: "/w"}, "unit")
+	r := newRecorder(&client.Workspace{Root: "/w"}, "unit", nil)
 	var stack ui.Reporter = stdinReporter{Reporter: base, n: &stdinNotice{}}
 	stack = watchReporter{Reporter: stack, watch: &notFoundWatch{}}
 	stack = &taskReporter{Reporter: stack, task: "unit", mu: &sync.Mutex{}}
-	p, stack := r.part(stack, "unit 1/2", "go test")
+	p, stack := r.part(stack, "unit 1/2", "go test", "go test")
 	ui.WarnFields(stack, "TIMEOUT", map[string]any{"contended": true}, "command exceeded %s", "15m0s")
 	w.Close()
 	b, _ := os.ReadFile(out)
