@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -159,6 +160,38 @@ type Acquire struct {
 	// before it ends: the helper withdraws its scheduled drain once the
 	// slot is held, and refuses as draining if it can't.
 	Undrain string `json:"undrain,omitempty"`
+	// MaxCPUPressure is the 1-minute load per vCPU (load1 ÷ vCPUs) at or
+	// above which the runner takes no new job beside the ones it holds, and
+	// starts no command beside the ones running (#353); 0 (or absent, from
+	// an older client) never holds one back for CPU.
+	MaxCPUPressure float64 `json:"max_cpu_pressure,omitempty"`
+}
+
+// CPULoad is a runner's CPU pressure when it held a job back for it: its
+// 1-minute load average, its vCPUs, and the limit (load per vCPU) the
+// job's runner config sets (Acquire.MaxCPUPressure).
+type CPULoad struct {
+	Load1 float64 `json:"load1"`
+	CPUs  int     `json:"cpus"`
+	Limit float64 `json:"limit"`
+	// Full: the runner had no room for the job either, so its CPUs alone
+	// don't hold it back; the load is still over the limit, and would
+	// hold the job back once a slot frees.
+	Full bool `json:"full,omitempty"`
+}
+
+// String says what the load is, as a wait explains it.
+func (c CPULoad) String() string {
+	return fmt.Sprintf("load %.1f on %d vCPUs", c.Load1, c.CPUs)
+}
+
+// CPUOver reports whether load1 on cpus vCPUs is at or above limit (load
+// per vCPU). A limit of 0 (off), or a reading that isn't one, never is.
+func CPUOver(load1 float64, cpus int, limit float64) bool {
+	if !(limit > 0) || cpus <= 0 || math.IsNaN(load1) || math.IsInf(load1, 0) || load1 < 0 {
+		return false
+	}
+	return load1/float64(cpus) >= limit
 }
 
 // LifetimeDrainAhead is how long before an ephemeral VM's max_lifetime it
@@ -230,6 +263,9 @@ func RunningJobs(holders []Holder) int {
 // Waiting is sent periodically while blocked on a full runner.
 type Waiting struct {
 	Holders []Holder `json:"holders"`
+	// CPU: the runner's CPUs are over the job's limit
+	// (Acquire.MaxCPUPressure), as in Busy.
+	CPU *CPULoad `json:"cpu,omitempty"`
 }
 
 // Acquired reports the slot granted.
@@ -253,6 +289,11 @@ type Acquired struct {
 // Busy is returned when Wait=false and nothing is free.
 type Busy struct {
 	Holders []Holder `json:"holders"`
+	// CPU: the runner's CPUs are over the job's limit
+	// (Acquire.MaxCPUPressure) beside the jobs it holds: it took no new
+	// job for that, overflow included, or, with CPU.Full, it had no room
+	// either. nil when they aren't (or the gate is off).
+	CPU *CPULoad `json:"cpu,omitempty"`
 }
 
 // Entry is one file in a sync manifest. ID is the Git blob SHA-1 of the
@@ -362,6 +403,10 @@ type Deps struct {
 	Setup     string            `json:"setup"`
 	Env       map[string]string `json:"env"`
 	TimeoutMS int64             `json:"timeout_ms"`
+	// CPUEnv is the project's cpu_env: the install gets the worker-count
+	// variables of internal/cpuenv from its CPU share, as commands do.
+	// Like SPOTEXEC_CPUS, they aren't part of the cache key.
+	CPUEnv bool `json:"cpu_env,omitempty"`
 	// Shared cache (optional): URLs (https presigned, or file:// in the
 	// simulator) for this dependency key, computed by the client. The helper
 	// only uses them if its own key matches CacheKey.
@@ -488,6 +533,93 @@ type Result struct {
 	// setup, preparing its container or collecting results (0: it never
 	// ran, or an older helper).
 	CommandMS int64 `json:"command_ms,omitempty"`
+	// Resources is how busy the VM was while the command ran (not its
+	// [setup] run); nil when it wasn't measured (a runner without
+	// /proc/loadavg, an older helper, a command that never started).
+	Resources *RunResources `json:"resources,omitempty"`
+}
+
+// RunResources is how busy the whole VM was while a command ran, sampled
+// every few seconds from its start to its exit (#354): the 1-minute load
+// average, and the share of that time some task waited for a CPU (CPU
+// PSI "some") or every task stalled on memory (memory PSI "full"). It
+// covers every job on the VM, the command's own processes included.
+type RunResources struct {
+	VCPUs     int `json:"vcpus"`                // the VM's CPUs
+	CPUsShare int `json:"cpus_share,omitempty"` // SPOTEXEC_CPUS: the job's share of them
+	// LoadAvgMean and LoadAvgPeak: the mean and highest 1-minute load
+	// average sampled.
+	LoadAvgMean float64 `json:"load_avg_mean"`
+	LoadAvgPeak float64 `json:"load_avg_peak"`
+	// The PSI shares are percentages of the time measured (the mean over
+	// the whole window, the peak over one sampling interval); absent when
+	// the kernel doesn't report them or the window was too short.
+	CPUPSISomeMean    *float64 `json:"cpu_psi_some_mean,omitempty"`
+	CPUPSISomePeak    *float64 `json:"cpu_psi_some_peak,omitempty"`
+	MemoryPSIFullMean *float64 `json:"memory_psi_full_mean,omitempty"`
+	MemoryPSIFullPeak *float64 `json:"memory_psi_full_peak,omitempty"`
+	// CPUPSISampledMS is how much of the window CPU PSI covered (reads
+	// that failed leave gaps).
+	CPUPSISampledMS int64 `json:"cpu_psi_sampled_ms,omitempty"`
+	// SampledMS is how long the load was sampled over, and Samples how
+	// many readings of it there were.
+	SampledMS int64 `json:"sampled_ms"`
+	Samples   int   `json:"samples"`
+}
+
+// Contention thresholds: a VM counts as oversubscribed when its mean load
+// was at least OversubscribedLoad times its CPUs over at least
+// ContentionMinWindow. Load counts tasks waiting on the disk too, so a
+// command counts as contended (likely slowed by waiting for a CPU) only
+// when CPU PSI, measured over at least that long and at least half the
+// window, shows some task waiting for a CPU at least ContentionMinCPUPSI
+// percent of the time.
+const (
+	OversubscribedLoad  = 1.5
+	ContentionMinCPUPSI = 10.0
+	ContentionMinWindow = 10 * time.Second
+)
+
+// LoadRatio is the mean load per CPU; 0 when unknown.
+func (r *RunResources) LoadRatio() float64 {
+	if r == nil || r.VCPUs <= 0 {
+		return 0
+	}
+	return r.LoadAvgMean / float64(r.VCPUs)
+}
+
+// Oversubscribed reports whether the VM's load ran well past its CPUs
+// while the command ran (see OversubscribedLoad).
+func (r *RunResources) Oversubscribed() bool {
+	return r != nil && r.Samples >= 2 && time.Duration(r.SampledMS)*time.Millisecond >= ContentionMinWindow &&
+		r.LoadRatio() >= OversubscribedLoad
+}
+
+// Contended reports whether the VM was oversubscribed and its tasks
+// measurably waited for a CPU (see ContentionMinCPUPSI): the command most
+// likely ran slower than it would have on a quieter VM. The VM's load
+// includes the command's own processes, so it may be the command's own
+// parallelism that loaded it.
+func (r *RunResources) Contended() bool {
+	return r.Oversubscribed() && r.CPUPSISomeMean != nil && *r.CPUPSISomeMean >= ContentionMinCPUPSI &&
+		time.Duration(r.CPUPSISampledMS)*time.Millisecond >= ContentionMinWindow &&
+		2*r.CPUPSISampledMS >= r.SampledMS // over most of the window, not a moment of it
+}
+
+// LoadNote describes the VM's mean load, as "load 28.1 on 8 vCPUs
+// (3.5×)", when it was oversubscribed; "" otherwise.
+func (r *RunResources) LoadNote() string {
+	if !r.Oversubscribed() {
+		return ""
+	}
+	return fmt.Sprintf("load %.1f on %d vCPU%s (%.1f×)", r.LoadAvgMean, r.VCPUs, plural(r.VCPUs), r.LoadRatio())
+}
+
+func plural(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
 }
 
 // Heartbeat is the body of a helper heartbeat (empty from older helpers):

@@ -424,7 +424,7 @@ func (p *Pool) Rank(ctx context.Context, exclude map[string]bool, c claim) (out 
 				usable++
 				window += w.units
 			}
-			if !(w.eligible || w.reclaim) || (n != nil && now.Before(n.BusyUntil)) {
+			if !(w.eligible || w.reclaim) || n.busy(p.R, now) {
 				continue
 			}
 			if f := s.Fences[w.in.ID]; f != nil && f.Owner != owner {

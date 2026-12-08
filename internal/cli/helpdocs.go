@@ -32,6 +32,7 @@ var docPages = []docPage{
 	{"configuration", "configuration.md", "Every key in config.toml and .spotexec.toml"},
 	{"tuning", "tuning.md", "Getting a larger project's checks to pass remotely"},
 	{"scaling", "scaling.md", "A small warm pool, VM costs, slots, queueing, sharding"},
+	{"github-actions", "github-actions.md", "sx in GitHub Actions jobs, sharing one Spot pool"},
 	{"pool", "POOL.md", "The Spot pool's design: scheduling, placement, draining"},
 	{"troubleshooting", "troubleshooting.md", "Error codes and what to do about them"},
 	{"reference", "reference.md", "Every command, and every file spotexec reads or writes"},

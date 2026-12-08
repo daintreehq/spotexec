@@ -2,6 +2,7 @@ package cli
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -34,10 +35,13 @@ const (
 	runRecordsKept  = 2000
 	runRecordsBytes = 32 << 20
 	recordTextMax   = 1024 // bytes of a warning, error or command line
-	recordWarnMax   = 100  // warnings kept per part (and for the whole run)
-	recordLaunchMax = 20   // launches kept per part
-	recordLogMax    = 40   // provider messages kept per launch
-	recordPartsMax  = 256  // parts of a task kept
+	// The most bytes the invocation's arguments take in a record; past
+	// this they are counted and hashed but not listed.
+	recordArgsMax   = 64 << 10
+	recordWarnMax   = 100 // warnings kept per part (and for the whole run)
+	recordLaunchMax = 20  // launches kept per part
+	recordLogMax    = 40  // provider messages kept per launch
+	recordPartsMax  = 256 // parts of a task kept
 	// What the whole record keeps, however many parts share it, so it
 	// stays well under a megabyte or two.
 	recordWarnTotal   = 400
@@ -66,8 +70,19 @@ type runRecord struct {
 	PID        int       `json:"pid"`
 	Worktree   string    `json:"worktree,omitempty"`
 	Cwd        string    `json:"cwd,omitempty"`
-	Task       string    `json:"task,omitempty"` // a parallel or sharded task
-	ExitCode   int       `json:"exit_code"`
+	Task       string    `json:"task,omitempty"` // the task run, if any
+	// The invocation's arguments as typed (#355): a task's, or a
+	// command and its own. Args is left out when there are none, or they
+	// don't fit (recordArgsMax) or aren't valid UTF-8; ArgsCount and
+	// ArgsSHA256 (of each argument's bytes followed by a NUL) are always
+	// there.
+	Args       []string `json:"args,omitempty"`
+	ArgsCount  int      `json:"args_count"`
+	ArgsSHA256 string   `json:"args_sha256"`
+	// CommandsSHA256 identifies the shell lines prepared for all of its
+	// parts, those left out of Parts too (commandsSum).
+	CommandsSHA256 string `json:"commands_sha256,omitempty"`
+	ExitCode       int    `json:"exit_code"`
 	// Warnings raised for the whole task rather than one of its parts.
 	Warnings        []recordWarning `json:"warnings"`
 	WarningsDropped int             `json:"warnings_dropped,omitempty"`
@@ -77,11 +92,14 @@ type runRecord struct {
 
 // recordPart is one run: the only part of a single run, or one of a task's.
 type recordPart struct {
-	Name       string    `json:"name,omitempty"` // the task part's label ("unit 2/4")
-	Command    string    `json:"command,omitempty"`
-	StartedAt  time.Time `json:"started_at"`
-	EndedAt    time.Time `json:"ended_at"`
-	DurationMS int64     `json:"duration_ms"`
+	Name    string `json:"name,omitempty"` // the task part's label ("unit 2/4")
+	Command string `json:"command,omitempty"`
+	// CommandSHA256 identifies the exact shell line prepared for this
+	// part (Command is cut for people).
+	CommandSHA256 string    `json:"command_sha256,omitempty"`
+	StartedAt     time.Time `json:"started_at"`
+	EndedAt       time.Time `json:"ended_at"`
+	DurationMS    int64     `json:"duration_ms"`
 	// Status: passed, failed, interrupted, or stopped (by a sibling's
 	// failure under fail_fast).
 	Status   string `json:"status"`
@@ -101,6 +119,10 @@ type recordPart struct {
 	TimedOut    bool             `json:"timed_out,omitempty"`
 	OOMKilled   bool             `json:"oom_killed,omitempty"`
 	SetupFailed bool             `json:"setup_failed,omitempty"`
+	// Resources: how busy the VM was while the command ran (its last
+	// attempt); absent when it wasn't measured (it ran here, or never
+	// started, or on an older helper).
+	Resources *protocol.RunResources `json:"resources,omitempty"`
 	// Error: spotexec failed the run (exit 125, or 123 for a project
 	// image that failed to build).
 	Error           *recordError    `json:"error,omitempty"`
@@ -165,10 +187,13 @@ type recorder struct {
 	warnings, launches, logs int
 }
 
-func newRecorder(ws *client.Workspace, task string) *recorder {
+// newRecorder starts the record of an invocation of task ("" for a
+// command) with args.
+func newRecorder(ws *client.Workspace, task string, args []string) *recorder {
 	r := &recorder{now: time.Now}
 	r.start = r.now()
 	r.rec = runRecord{Version: runRecordVersion, StartedAt: r.start.UTC(), PID: os.Getpid(), Task: task, Warnings: []recordWarning{}, Parts: []*recordPart{}}
+	r.rec.Args, r.rec.ArgsCount, r.rec.ArgsSHA256 = recordArgs(args)
 	if ws != nil {
 		r.rec.Worktree, r.rec.Cwd = ws.Root, ws.Cwd
 		if r.rec.Cwd == "." {
@@ -187,10 +212,64 @@ func (r *recorder) reporter(rep ui.Reporter) ui.Reporter {
 	return &recordingReporter{Reporter: rep, r: r}
 }
 
-// part starts recording one run and returns its reporter: rep, recording
-// its warnings and launches.
-func (r *recorder) part(rep ui.Reporter, name, command string) (*recordPart, ui.Reporter) {
-	p := &recordPart{Name: name, Command: clip(command), StartedAt: r.now().UTC(), PhasesMS: map[string]int64{}, Warnings: []recordWarning{}}
+// recordArgs is what a record keeps of args: the list itself when it is
+// valid UTF-8 (JSON would change other bytes) and its value in the record
+// takes at most recordArgsMax bytes, and always their count and SHA-256,
+// so identical runs match.
+func recordArgs(args []string) (kept []string, n int, sum string) {
+	h := sha256.New()
+	valid, size := true, 0
+	for _, a := range args {
+		h.Write([]byte(a))
+		h.Write([]byte{0})
+		valid = valid && utf8.ValidString(a)
+		size += len(a) + 2 // quoted, at the least
+	}
+	sum = hex.EncodeToString(h.Sum(nil))
+	// A list that can't fit isn't encoded: it could be megabytes.
+	if len(args) == 0 || !valid || size > recordArgsMax {
+		return nil, len(args), sum
+	}
+	// As save indents it, a field of the record.
+	if b, err := json.MarshalIndent(args, "  ", "  "); err != nil || len(b) > recordArgsMax {
+		return nil, len(args), sum
+	}
+	return append([]string(nil), args...), len(args), sum
+}
+
+// commands records the shell lines prepared for every part of the
+// invocation, in order, with their labels.
+func (r *recorder) commands(labels, lines []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rec.CommandsSHA256 = commandsSum(labels, lines)
+}
+
+// commandsSum is the SHA-256 of each part's label and shell line, each
+// preceded by its length in bytes as a decimal and a colon; "" when no part
+// has a command (a sync).
+func commandsSum(labels, lines []string) string {
+	h := sha256.New()
+	has := false
+	for i, line := range lines {
+		has = has || line != ""
+		fmt.Fprintf(h, "%d:%s%d:%s", len(labels[i]), labels[i], len(line), line)
+	}
+	if !has {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// part starts recording one run of the shell line command, shown to
+// people as display, and returns its reporter: rep, recording its
+// warnings and launches.
+func (r *recorder) part(rep ui.Reporter, name, display, command string) (*recordPart, ui.Reporter) {
+	p := &recordPart{Name: name, Command: clip(display), StartedAt: r.now().UTC(), PhasesMS: map[string]int64{}, Warnings: []recordWarning{}}
+	if command != "" {
+		sum := sha256.Sum256([]byte(command))
+		p.CommandSHA256 = hex.EncodeToString(sum[:])
+	}
 	r.mu.Lock()
 	if len(r.rec.Parts) < recordPartsMax {
 		r.rec.Parts = append(r.rec.Parts, p)
@@ -224,6 +303,9 @@ func (r *recorder) end(p *recordPart, res client.Result, err error, code int, st
 		p.PhasesMS[k] = d.Milliseconds()
 	}
 	p.TimedOut, p.OOMKilled, p.SetupFailed = res.TimedOut, res.OOMKilled, res.SetupFailed
+	if !local {
+		p.Resources = res.Resources
+	}
 	if err != nil {
 		p.Error = &recordError{Code: errorCode(err), Reason: res.LostCode, Message: clip(err.Error())}
 	}
@@ -406,6 +488,10 @@ func (rr *recordingReporter) Event(name string, fields map[string]any) {
 }
 
 func (rr *recordingReporter) Warn(code, format string, args ...any) {
+	rr.WarnFields(code, nil, format, args...)
+}
+
+func (rr *recordingReporter) WarnFields(code string, fields map[string]any, format string, args ...any) {
 	kept := make([]any, len(args))
 	for i, a := range args {
 		if _, ok := a.(outputText); ok {
@@ -414,7 +500,7 @@ func (rr *recordingReporter) Warn(code, format string, args ...any) {
 		kept[i] = a
 	}
 	rr.r.warn(rr.p, code, fmt.Sprintf(format, kept...))
-	rr.Reporter.Warn(code, format, args...)
+	ui.WarnFields(rr.Reporter, code, fields, format, args...)
 }
 
 var ansiSeq = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)?`)

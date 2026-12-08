@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/daintreehq/spotexec/internal/cpuenv"
 	"github.com/daintreehq/spotexec/internal/depskey"
 	"github.com/daintreehq/spotexec/internal/fsid"
 	"github.com/daintreehq/spotexec/internal/protocol"
@@ -307,7 +308,12 @@ func (s *Session) buildDeps(d protocol.Deps, key, cacheRoot string) error {
 	}
 	// The install may use every CPU, so it gets the share to size its
 	// worker pools from, as commands do.
-	env["SPOTEXEC_CPUS"] = strconv.Itoa(s.cpuShare())
+	share := s.cpuShare()
+	env["SPOTEXEC_CPUS"] = strconv.Itoa(share)
+	if d.CPUEnv {
+		// Before d.Env, so [env] and env_allow win.
+		cpuenv.Fill(env, share, runtime.NumCPU(), nil)
+	}
 	for k, v := range d.Env {
 		env[k] = v
 	}

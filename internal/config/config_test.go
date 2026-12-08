@@ -970,6 +970,26 @@ func TestContainerCPUPinning(t *testing.T) {
 	}
 }
 
+func TestCPUEnv(t *testing.T) {
+	for body, ok := range map[string]bool{
+		"cpu_env = true\n":    true, // no container needed
+		"cpu_env = false\n":   true,
+		"":                    true,
+		"cpu_env = \"yes\"\n": false,
+		"[container]\nimage = \"node:22\"\ncpu_env = true\n": false, // top-level only
+	} {
+		pp := filepath.Join(t.TempDir(), ".spotexec.toml")
+		os.WriteFile(pp, []byte(body), 0o644)
+		p, err := LoadProject(pp)
+		if (err == nil) != ok {
+			t.Errorf("%q: err = %v, want ok=%v", body, err, ok)
+		}
+		if err == nil && p.CPUEnv != strings.Contains(body, "cpu_env = true") {
+			t.Errorf("%q: CPUEnv = %v", body, p.CPUEnv)
+		}
+	}
+}
+
 func TestWritebackLimits(t *testing.T) {
 	load := func(body string) (*Project, error) {
 		pp := filepath.Join(t.TempDir(), ".spotexec.toml")
@@ -1473,5 +1493,40 @@ func TestWorkVolume(t *testing.T) {
 	}
 	if _, err := mergeProject(t, g, "[runners.bad]\nextends = \"aws\"\nwork_volume_gb = 7\n"); err == nil || !strings.Contains(err.Error(), "work_volume_gb") {
 		t.Errorf("project work_volume_gb = 7: %v", err)
+	}
+}
+
+// max_cpu_pressure (#353) defaults to 1.5 load per vCPU, 0 turns it off, a
+// negative or non-finite value is refused, and a project runner inherits
+// its base's value unless it sets its own, without writing through to it.
+func TestMaxCPUPressure(t *testing.T) {
+	g, err := loadGlobalText(t, "[runners.aws]\ntype = \"aws-spot\"\nregion = \"us-east-1\"\n"+
+		"[runners.off]\ntype = \"aws-spot\"\nregion = \"us-east-1\"\nmax_cpu_pressure = 0\n"+
+		"[runners.tight]\ntype = \"aws-spot\"\nregion = \"us-east-1\"\nmax_cpu_pressure = 1.25\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]float64{"aws": 1.5, "off": 0, "tight": 1.25} {
+		if got := g.Runners[name].CPUPressureLimit(); got != want {
+			t.Errorf("%s: limit %g, want %g", name, got, want)
+		}
+	}
+	for _, bad := range []string{"-1", "nan", "inf"} {
+		if _, err := loadGlobalText(t, "[runners.aws]\ntype = \"aws-spot\"\nregion = \"us-east-1\"\nmax_cpu_pressure = "+bad+"\n"); err == nil || !strings.Contains(err.Error(), "max_cpu_pressure") {
+			t.Errorf("%s: %v", bad, err)
+		}
+	}
+	c, err := mergeProject(t, g, "[runners.loose]\nextends = \"tight\"\nmax_cpu_pressure = 3\n[runners.same]\nextends = \"tight\"\nmax_slots = 2\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Global.Runners["loose"].CPUPressureLimit(); got != 3 {
+		t.Errorf("project override: %g", got)
+	}
+	if got := c.Global.Runners["tight"].CPUPressureLimit(); got != 1.25 {
+		t.Errorf("the project's value wrote through to its base: %g", got)
+	}
+	if got := c.Global.Runners["same"].CPUPressureLimit(); got != 1.25 {
+		t.Errorf("a project runner dropped its base's value: %g", got)
 	}
 }

@@ -72,6 +72,29 @@ Compute-optimized instance types such as c6a and c7a have 2 GB of memory per vCP
 
 Jobs sharing a VM share its CPUs, so a job runs on every CPU the others leave idle, and a container sees all of the VM's CPUs. Tools that size themselves by core count (Vitest through Node's `os.availableParallelism()`, Go's `GOMAXPROCS`, `make -j$(nproc)`) start a worker per vCPU in every job, and with four jobs on a VM that is four times the workers, each holding its own memory. Give them `$SPOTEXEC_CPUS`, the job's fair share, instead: `--maxWorkers=$SPOTEXEC_CPUS`, `make -j$SPOTEXEC_CPUS`, `GOMAXPROCS=$SPOTEXEC_CPUS`. A job alone on the VM still borrows idle CPUs through a tool's own threads and the processes it spawns; for a run that should spread its workers across the whole VM, use `--exclusive`. Timing-sensitive work that needs a fixed block of CPUs can set [`cpu_pinning = true`](environments.md#settings).
 
+When wiring `$SPOTEXEC_CPUS` into every tool is easy to miss, set `cpu_env = true` at the top of `.spotexec.toml`. A job sharing its VM then gets the common worker-count variables set to its share, for its commands, `[setup]` and the dependency install:
+
+| Variable | What reads it |
+| --- | --- |
+| `OMP_NUM_THREADS` | GNU `nproc`, which prints it unless `OMP_THREAD_LIMIT` is lower (so `make -j$(nproc)` follows), and OpenMP; OpenBLAS too, unless one of its own `OPENBLAS_*` thread variables is set. BusyBox's `nproc`, as on Alpine, ignores it |
+| `GOMAXPROCS` | Go programs, including `go test` binaries |
+| `CARGO_BUILD_JOBS` | Cargo's parallel `rustc` jobs |
+| `PYTEST_XDIST_AUTO_NUM_WORKERS` | pytest-xdist's `-n auto` |
+| `VITEST_MAX_WORKERS` | Vitest 4 |
+
+On an 8-vCPU VM with `max_slots = 4`, with GNU `nproc`:
+
+```console
+$ sx -- 'echo cpus=$SPOTEXEC_CPUS nproc=$(nproc)'
+cpus=2 nproc=2
+$ sx --exclusive -- 'echo cpus=$SPOTEXEC_CPUS nproc=$(nproc)'
+cpus=8 nproc=8
+```
+
+A variable that `[env]` sets, or `env_allow` forwards, keeps that value, so a project can still choose its own count; on a local fallback, so does one set in your shell, and a command can set one itself (`sx -- 'VITEST_MAX_WORKERS=1 vitest run'`). The values follow the computed share even when `[env]` overrides `SPOTEXEC_CPUS`. A value from a runner's login environment or a container image is replaced, since spotexec can't see it. An `--exclusive` run, a runner with one slot, and a single part of a local fallback get none of them, so their tools see every CPU. These are defaults for tools, not a limit or a pin: CPU affinity doesn't change, so Node's `os.availableParallelism()` still counts every CPU, and a job alone on a shared VM still sizes its pools to its share, borrowing idle CPUs only through what else it runs; use `--exclusive` for a run that should spread across the whole VM.
+
+Vitest reads `VITEST_MAX_WORKERS` over its config file and its flags. A project's `maxWorkers: 6` becomes the share, which is the point, but so do `fileParallelism: false` and `--no-file-parallelism`, which Vitest implements as one worker: a suite whose files must run one at a time sets `VITEST_MAX_WORKERS = "1"` in `[env]`, or on the command that needs it. Vitest 1-3 read other variables (`VITEST_MAX_THREADS`, `VITEST_MAX_FORKS`), which `cpu_env` leaves alone because Vitest 1 and 2 reject a maximum below their default minimum; pass `--minWorkers=1 --maxWorkers=$SPOTEXEC_CPUS` to them (the minimum too, or the same versions refuse the run). Jest (`--maxWorkers`), Playwright (`--workers`) and anything else sized from `os.availableParallelism()` read no variable, so they need `$SPOTEXEC_CPUS` passed by hand too. `MAKEFLAGS` and `CMAKE_BUILD_PARALLEL_LEVEL` aren't set, because they would turn on parallel builds that run serially by default.
+
 ### Run the whole suite on one warm VM, not sharded like CI
 
 CI shards a suite because every CI job starts on a fresh machine anyway. On spotexec, a warm VM is the cheap part: each extra VM costs a cold start (boot, image, dependency restore, sync and setup) and then bills its idle timeout. Run the whole suite as one `exclusive` task, and let the test runner spread across all of the VM's CPUs:

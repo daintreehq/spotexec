@@ -27,10 +27,10 @@ func scriptHelpers(t *testing.T, answer func(req AcquireRequest, host string, n 
 	t.Helper()
 	h := &helperScript{probes: map[string]int{}, answer: answer}
 	old := tryAcquireFn
-	tryAcquireFn = func(_ context.Context, req AcquireRequest, r *config.Runner, _ provider.Provider, tg provider.Target, _ bool) (*Lease, []protocol.Holder, error) {
+	tryAcquireFn = func(_ context.Context, req AcquireRequest, r *config.Runner, _ provider.Provider, tg provider.Target, _ bool) (*Lease, protocol.Busy, error) {
 		if req.onSend != nil { // as tryAcquire does, just before sending
 			if err := req.onSend(); err != nil {
-				return nil, nil, err
+				return nil, protocol.Busy{}, err
 			}
 		}
 		h.mu.Lock()
@@ -41,7 +41,7 @@ func scriptHelpers(t *testing.T, answer func(req AcquireRequest, host string, n 
 		if l != nil {
 			l.Runner = r
 		}
-		return l, nil, err // a nil lease and error: busy
+		return l, protocol.Busy{}, err // a nil lease and error: busy
 	}
 	t.Cleanup(func() { tryAcquireFn = old })
 	return h

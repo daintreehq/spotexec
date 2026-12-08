@@ -25,28 +25,28 @@ func slowHelpers(t *testing.T, after time.Duration, lease, honor bool) func() []
 	var mu sync.Mutex
 	var probed []string
 	old := tryAcquireFn
-	tryAcquireFn = func(ctx context.Context, req AcquireRequest, r *config.Runner, _ provider.Provider, tg provider.Target, _ bool) (*Lease, []protocol.Holder, error) {
+	tryAcquireFn = func(ctx context.Context, req AcquireRequest, r *config.Runner, _ provider.Provider, tg provider.Target, _ bool) (*Lease, protocol.Busy, error) {
 		mu.Lock()
 		probed = append(probed, tg.Host)
 		mu.Unlock()
 		if req.onSend != nil {
 			if err := req.onSend(); err != nil {
-				return nil, nil, err
+				return nil, protocol.Busy{}, err
 			}
 		}
 		if honor {
 			select {
 			case <-ctx.Done():
-				return nil, nil, ctx.Err()
+				return nil, protocol.Busy{}, ctx.Err()
 			case <-time.After(after):
 			}
 		} else {
 			time.Sleep(after)
 		}
 		if lease {
-			return &Lease{Runner: r}, nil, nil
+			return &Lease{Runner: r}, protocol.Busy{}, nil
 		}
-		return nil, nil, errors.New("dial tcp " + tg.Host + ":22: connect: connection refused")
+		return nil, protocol.Busy{}, errors.New("dial tcp " + tg.Host + ":22: connect: connection refused")
 	}
 	t.Cleanup(func() { tryAcquireFn = old })
 	return func() []string {
@@ -129,11 +129,11 @@ func TestAcquireCommitStopsAtQueueDeadline(t *testing.T) {
 	var unlock func()
 	probed := false
 	old := tryAcquireFn
-	tryAcquireFn = func(_ context.Context, req AcquireRequest, r *config.Runner, _ provider.Provider, _ provider.Target, _ bool) (*Lease, []protocol.Holder, error) {
+	tryAcquireFn = func(_ context.Context, req AcquireRequest, r *config.Runner, _ provider.Provider, _ provider.Target, _ bool) (*Lease, protocol.Busy, error) {
 		probed = true
 		if req.onSend != nil {
 			if err := req.onSend(); err != nil {
-				return nil, nil, err
+				return nil, protocol.Busy{}, err
 			}
 		}
 		f, err := os.OpenFile(filepath.Join(p.dir, "pool.lock"), os.O_CREATE|os.O_RDWR, 0o600)
@@ -143,7 +143,7 @@ func TestAcquireCommitStopsAtQueueDeadline(t *testing.T) {
 			t.Error(err)
 		}
 		unlock = func() { f.Close() }
-		return &Lease{Runner: r}, nil, nil
+		return &Lease{Runner: r}, protocol.Busy{}, nil
 	}
 	t.Cleanup(func() { tryAcquireFn = old })
 	rep := &recRep{}
