@@ -158,11 +158,11 @@ type Runner struct {
 	ExtendsType string `toml:"extends_type"` // project runners: or inherit any of your runners of this type
 
 	// Common
-	MaxSlots        int      `toml:"max_slots"`
+	MaxSlots int `toml:"max_slots"`
 	// MaxCPUPressure: the 1-minute load per vCPU at or above which a
 	// machine running jobs takes no new one, nor starts another command;
 	// unset: DefaultMaxCPUPressure, 0: off (#353). See CPUPressureLimit.
-	MaxCPUPressure *float64 `toml:"max_cpu_pressure"`
+	MaxCPUPressure  *float64 `toml:"max_cpu_pressure"`
 	Priority        int      `toml:"priority"`
 	WorkRoot        string   `toml:"work_root"`
 	RemotePathSetup string   `toml:"remote_path_setup"`

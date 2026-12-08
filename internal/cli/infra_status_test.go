@@ -350,3 +350,43 @@ func TestStatusSlotsOmitEmptyGroups(t *testing.T) {
 		}
 	}
 }
+
+// #353: status marks a VM whose CPU pressure holds new runs back (it holds
+// a job, and its load per vCPU is at or over the runner's
+// max_cpu_pressure), with why, and not an idle one, a cool one, or one
+// whose runner turns the gate off.
+func TestStatusMarksCPUHeldVM(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := provider.Info{State: provider.StateRunning}
+	jobs := []protocol.Holder{{Token: 1, HelperPID: 10, Phased: true, Phase: protocol.PhaseRun, Run: 1}}
+	off := 0.0
+	rows := []runnerStatus{
+		{Name: "hot", r: &config.Runner{MaxSlots: 4}, Info: running, Helper: &helper.Status{CPUs: 8, Load1: 30.4, Holders: jobs}},
+		{Name: "idle", r: &config.Runner{MaxSlots: 4}, Info: running, Helper: &helper.Status{CPUs: 8, Load1: 30.4, Holders: []protocol.Holder{}}},
+		{Name: "cool", r: &config.Runner{MaxSlots: 4}, Info: running, Helper: &helper.Status{CPUs: 8, Load1: 11.6, Holders: jobs}},
+		{Name: "off", r: &config.Runner{MaxSlots: 4, MaxCPUPressure: &off}, Info: running, Helper: &helper.Status{CPUs: 8, Load1: 30.4, Holders: jobs}},
+	}
+	printStatus(f, rows, nil)
+	f.Close()
+	b, _ := os.ReadFile(path)
+	out := string(b)
+	lines := strings.Split(out, "\n")
+	for i, want := range []bool{true, false, false, false} {
+		if got := strings.Contains(lines[i+1], " held "); got != want {
+			t.Errorf("row %q: held %v, want %v:\n%s", rows[i].Name, got, want, out)
+		}
+	}
+	if !strings.Contains(out, "  hot: held back for CPU: load 30.4 on 8 vCPUs is at or over max_cpu_pressure (1.5 per vCPU): it takes no new runs, nor starts another command, until its load drops below 12.0") {
+		t.Fatalf("no reason:\n%s", out)
+	}
+	if strings.Count(out, "held back for CPU") != 1 {
+		t.Fatalf("more than one VM explained as held back:\n%s", out)
+	}
+	if c := cpuHeldBack(rows[0].r, rows[0].Helper); c == nil || c.Load1 != 30.4 || c.CPUs != 8 || c.Limit != 1.5 {
+		t.Fatalf("cpu_held %+v", c)
+	}
+}
