@@ -658,7 +658,7 @@ func TestLocalEnvCPUEnv(t *testing.T) {
 	}
 	share := strconv.Itoa(max(1, n/2))
 	env := last(localEnv(l, client.Options{Env: map[string]string{"VITEST_MAX_WORKERS": "1"}}, 1, 2))
-	for k, want := range map[string]string{"OMP_NUM_THREADS": share, "GOMAXPROCS": "6", "CARGO_BUILD_JOBS": "9", "VITEST_MAX_WORKERS": "1", "VITEST_MAX_FORKS": share} {
+	for k, want := range map[string]string{"OMP_NUM_THREADS": share, "GOMAXPROCS": "6", "CARGO_BUILD_JOBS": "9", "VITEST_MAX_WORKERS": "1", "VITEST_MAX_FORKS": share, "VITEST_MIN_FORKS": "1"} {
 		if env[k] != want {
 			t.Errorf("two parts: %s = %q, want %q", k, env[k], want)
 		}
