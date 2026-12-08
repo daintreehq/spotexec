@@ -78,6 +78,10 @@ type stdinReporter struct {
 	n *stdinNotice
 }
 
+func (r stdinReporter) WarnFields(code string, fields map[string]any, format string, args ...any) {
+	ui.WarnFields(r.Reporter, code, fields, format, args...)
+}
+
 func (r stdinReporter) Event(name string, fields map[string]any) {
 	if name == "result" {
 		r.n.check(r.Reporter)

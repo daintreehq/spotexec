@@ -488,6 +488,93 @@ type Result struct {
 	// setup, preparing its container or collecting results (0: it never
 	// ran, or an older helper).
 	CommandMS int64 `json:"command_ms,omitempty"`
+	// Resources is how busy the VM was while the command ran (not its
+	// [setup] run); nil when it wasn't measured (a runner without
+	// /proc/loadavg, an older helper, a command that never started).
+	Resources *RunResources `json:"resources,omitempty"`
+}
+
+// RunResources is how busy the whole VM was while a command ran, sampled
+// every few seconds from its start to its exit (#354): the 1-minute load
+// average, and the share of that time some task waited for a CPU (CPU
+// PSI "some") or every task stalled on memory (memory PSI "full"). It
+// covers every job on the VM, the command's own processes included.
+type RunResources struct {
+	VCPUs     int `json:"vcpus"`                // the VM's CPUs
+	CPUsShare int `json:"cpus_share,omitempty"` // SPOTEXEC_CPUS: the job's share of them
+	// LoadAvgMean and LoadAvgPeak: the mean and highest 1-minute load
+	// average sampled.
+	LoadAvgMean float64 `json:"load_avg_mean"`
+	LoadAvgPeak float64 `json:"load_avg_peak"`
+	// The PSI shares are percentages of the time measured (the mean over
+	// the whole window, the peak over one sampling interval); absent when
+	// the kernel doesn't report them or the window was too short.
+	CPUPSISomeMean    *float64 `json:"cpu_psi_some_mean,omitempty"`
+	CPUPSISomePeak    *float64 `json:"cpu_psi_some_peak,omitempty"`
+	MemoryPSIFullMean *float64 `json:"memory_psi_full_mean,omitempty"`
+	MemoryPSIFullPeak *float64 `json:"memory_psi_full_peak,omitempty"`
+	// CPUPSISampledMS is how much of the window CPU PSI covered (reads
+	// that failed leave gaps).
+	CPUPSISampledMS int64 `json:"cpu_psi_sampled_ms,omitempty"`
+	// SampledMS is how long the load was sampled over, and Samples how
+	// many readings of it there were.
+	SampledMS int64 `json:"sampled_ms"`
+	Samples   int   `json:"samples"`
+}
+
+// Contention thresholds: a VM counts as oversubscribed when its mean load
+// was at least OversubscribedLoad times its CPUs over at least
+// ContentionMinWindow. Load counts tasks waiting on the disk too, so a
+// command counts as contended (likely slowed by waiting for a CPU) only
+// when CPU PSI, measured over at least that long and at least half the
+// window, shows some task waiting for a CPU at least ContentionMinCPUPSI
+// percent of the time.
+const (
+	OversubscribedLoad  = 1.5
+	ContentionMinCPUPSI = 10.0
+	ContentionMinWindow = 10 * time.Second
+)
+
+// LoadRatio is the mean load per CPU; 0 when unknown.
+func (r *RunResources) LoadRatio() float64 {
+	if r == nil || r.VCPUs <= 0 {
+		return 0
+	}
+	return r.LoadAvgMean / float64(r.VCPUs)
+}
+
+// Oversubscribed reports whether the VM's load ran well past its CPUs
+// while the command ran (see OversubscribedLoad).
+func (r *RunResources) Oversubscribed() bool {
+	return r != nil && r.Samples >= 2 && time.Duration(r.SampledMS)*time.Millisecond >= ContentionMinWindow &&
+		r.LoadRatio() >= OversubscribedLoad
+}
+
+// Contended reports whether the VM was oversubscribed and its tasks
+// measurably waited for a CPU (see ContentionMinCPUPSI): the command most
+// likely ran slower than it would have on a quieter VM. The VM's load
+// includes the command's own processes, so it may be the command's own
+// parallelism that loaded it.
+func (r *RunResources) Contended() bool {
+	return r.Oversubscribed() && r.CPUPSISomeMean != nil && *r.CPUPSISomeMean >= ContentionMinCPUPSI &&
+		time.Duration(r.CPUPSISampledMS)*time.Millisecond >= ContentionMinWindow &&
+		2*r.CPUPSISampledMS >= r.SampledMS // over most of the window, not a moment of it
+}
+
+// LoadNote describes the VM's mean load, as "load 28.1 on 8 vCPUs
+// (3.5×)", when it was oversubscribed; "" otherwise.
+func (r *RunResources) LoadNote() string {
+	if !r.Oversubscribed() {
+		return ""
+	}
+	return fmt.Sprintf("load %.1f on %d vCPU%s (%.1f×)", r.LoadAvgMean, r.VCPUs, plural(r.VCPUs), r.LoadRatio())
+}
+
+func plural(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
 }
 
 // Heartbeat is the body of a helper heartbeat (empty from older helpers):

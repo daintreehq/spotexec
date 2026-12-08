@@ -489,7 +489,9 @@ func (s *Session) exec(e protocol.Exec) error {
 	// runner, not the script's result. One that finished on its own is
 	// never one.
 	var peakMB int64 // the most the containers were seen using in the pool
-	runPhase := func(shell, dir string, timeout time.Duration, out io.Writer) (pr procResult, shutdown, oom bool, err error) {
+	// resources: how busy the VM was while the command (not the setup) ran.
+	var resources *protocol.RunResources
+	runPhase := func(shell, dir string, timeout time.Duration, out io.Writer, measure bool) (pr procResult, shutdown, oom bool, err error) {
 		script, runEnv, cleanup := shell, env, func() error { return nil }
 		if strings.TrimSpace(e.Setup) != "" {
 			script = e.Setup + "\n" + script
@@ -521,7 +523,18 @@ func (s *Session) exec(e protocol.Exec) error {
 			s.relMu.Unlock()
 			stopWatch = s.watchMemory(s.lastContainer.cid, permit)
 		}
+		// The VM's load says nothing of a command a remote docker daemon
+		// runs on another machine.
+		var stopLoad func() *protocol.RunResources
+		if measure && (e.Container == nil || dockerRemote(s.lastContainer.d.info) == "") {
+			stopLoad = watchLoad(vmCPUs(), s.cpuShare())
+		}
 		pr = s.runProc(script, dir, runEnv, timeout, grace, e.SpotWatch, out)
+		if stopLoad != nil {
+			if r := stopLoad(); pr.startErr == nil {
+				resources = r
+			}
+		}
 		if stopWatch != nil {
 			peakMB = max(peakMB, stopWatch())
 		}
@@ -556,7 +569,7 @@ func (s *Session) exec(e protocol.Exec) error {
 	if strings.TrimSpace(e.SetupRun) != "" {
 		out := tailbuf.New(setupOutputMax)
 		t := time.Now()
-		pr, shutdown, oom, err = runPhase(e.SetupRun, s.workspace, time.Duration(e.SetupTimeoutMS)*time.Millisecond, out)
+		pr, shutdown, oom, err = runPhase(e.SetupRun, s.workspace, time.Duration(e.SetupTimeoutMS)*time.Millisecond, out, false)
 		if err != nil {
 			stuck = true
 			return err
@@ -583,7 +596,7 @@ func (s *Session) exec(e protocol.Exec) error {
 	}
 	var commandMS int64
 	if !setupFailed {
-		pr, shutdown, oom, err = runPhase(e.Shell, dir, timeout, nil)
+		pr, shutdown, oom, err = runPhase(e.Shell, dir, timeout, nil, true)
 		if err != nil {
 			stuck = true
 			return err
@@ -599,7 +612,7 @@ func (s *Session) exec(e protocol.Exec) error {
 		ExitCode: pr.code, Signal: pr.signal, TimedOut: pr.timedOut, Canceled: pr.canceled,
 		Interrupted: pr.spotIntr || s.interrupted.Load(), DurationMS: time.Since(start).Milliseconds(),
 		Shutdown: shutdown, SetupFailed: setupFailed, SetupMS: setupMS, CommandMS: commandMS,
-		PeakMemoryMB: peakMB,
+		PeakMemoryMB: peakMB, Resources: resources,
 	}
 	if pr.startErr != nil {
 		res.StartError = pr.startErr.Error()

@@ -119,6 +119,10 @@ type recordPart struct {
 	TimedOut    bool             `json:"timed_out,omitempty"`
 	OOMKilled   bool             `json:"oom_killed,omitempty"`
 	SetupFailed bool             `json:"setup_failed,omitempty"`
+	// Resources: how busy the VM was while the command ran (its last
+	// attempt); absent when it wasn't measured (it ran here, or never
+	// started, or on an older helper).
+	Resources *protocol.RunResources `json:"resources,omitempty"`
 	// Error: spotexec failed the run (exit 125, or 123 for a project
 	// image that failed to build).
 	Error           *recordError    `json:"error,omitempty"`
@@ -299,6 +303,9 @@ func (r *recorder) end(p *recordPart, res client.Result, err error, code int, st
 		p.PhasesMS[k] = d.Milliseconds()
 	}
 	p.TimedOut, p.OOMKilled, p.SetupFailed = res.TimedOut, res.OOMKilled, res.SetupFailed
+	if !local {
+		p.Resources = res.Resources
+	}
 	if err != nil {
 		p.Error = &recordError{Code: errorCode(err), Reason: res.LostCode, Message: clip(err.Error())}
 	}
@@ -481,6 +488,10 @@ func (rr *recordingReporter) Event(name string, fields map[string]any) {
 }
 
 func (rr *recordingReporter) Warn(code, format string, args ...any) {
+	rr.WarnFields(code, nil, format, args...)
+}
+
+func (rr *recordingReporter) WarnFields(code string, fields map[string]any, format string, args ...any) {
 	kept := make([]any, len(args))
 	for i, a := range args {
 		if _, ok := a.(outputText); ok {
@@ -489,7 +500,7 @@ func (rr *recordingReporter) Warn(code, format string, args ...any) {
 		kept[i] = a
 	}
 	rr.r.warn(rr.p, code, fmt.Sprintf(format, kept...))
-	rr.Reporter.Warn(code, format, args...)
+	ui.WarnFields(rr.Reporter, code, fields, format, args...)
 }
 
 var ansiSeq = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)?`)

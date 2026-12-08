@@ -107,7 +107,40 @@ func (j *jsonReporter) Done(string, bool)     {}
 func (j *jsonReporter) PartDone(string, bool) {}
 func (j *jsonReporter) IsJSON() bool          { return true }
 func (j *jsonReporter) Warn(code, format string, args ...any) {
-	j.Event("warning", map[string]any{"code": code, "message": fmt.Sprintf(format, args...)})
+	j.WarnFields(code, nil, format, args...)
+}
+
+func (j *jsonReporter) WarnFields(code string, fields map[string]any, format string, args ...any) {
+	j.Event("warning", warningFields(code, fmt.Sprintf(format, args...), fields))
+}
+
+// FieldWarner is a Reporter whose warning events can carry fields beyond
+// their code and message. Every reporter here is one, and so must be
+// anything wrapping one (forwarding through WarnFields).
+type FieldWarner interface {
+	WarnFields(code string, fields map[string]any, format string, args ...any)
+}
+
+// WarnFields warns on rep with fields added to the warning event (as
+// "contended": true on a TIMEOUT); a reporter that can't carry them warns
+// without them.
+func WarnFields(rep Reporter, code string, fields map[string]any, format string, args ...any) {
+	if w, ok := rep.(FieldWarner); ok {
+		w.WarnFields(code, fields, format, args...)
+		return
+	}
+	rep.Warn(code, format, args...)
+}
+
+// warningFields is a warning event's fields: code and message, then any
+// others (which never replace those two).
+func warningFields(code, msg string, fields map[string]any) map[string]any {
+	m := make(map[string]any, len(fields)+2)
+	for k, v := range fields {
+		m[k] = v
+	}
+	m["code"], m["message"] = code, msg
+	return m
 }
 
 // EventsFormat is the format version of the NDJSON events, which every
@@ -249,6 +282,10 @@ func (p *prettyReporter) clearLocked() {
 }
 
 func (p *prettyReporter) Warn(code, format string, args ...any) {
+	p.WarnFields(code, nil, format, args...)
+}
+
+func (p *prettyReporter) WarnFields(code string, fields map[string]any, format string, args ...any) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	line := p.line
@@ -260,7 +297,7 @@ func (p *prettyReporter) Warn(code, format string, args ...any) {
 		p.mu.Lock()
 	}
 	if p.extra != nil {
-		p.extra.Write(eventLine("warning", map[string]any{"code": code, "message": fmt.Sprintf(format, args...)}))
+		p.extra.Write(eventLine("warning", warningFields(code, fmt.Sprintf(format, args...), fields)))
 	}
 }
 
@@ -472,12 +509,16 @@ func (p *plainReporter) Clear() {
 }
 
 func (p *plainReporter) Warn(code, format string, args ...any) {
+	p.WarnFields(code, nil, format, args...)
+}
+
+func (p *plainReporter) WarnFields(code string, fields map[string]any, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	fmt.Fprintf(p.w, "sx: warning: %s\n", msg)
 	if p.extra != nil {
-		p.extra.Write(eventLine("warning", map[string]any{"code": code, "message": msg}))
+		p.extra.Write(eventLine("warning", warningFields(code, msg, fields)))
 	}
 }
 

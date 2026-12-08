@@ -150,6 +150,9 @@ type Result struct {
 	// SetupFailed: [setup] failed, timed out or couldn't start, so the
 	// command never ran (ExitCode is 1, or 124 for a timeout).
 	SetupFailed bool `json:"setup_failed,omitempty"`
+	// Resources is how busy the VM was while the last attempt's command
+	// ran; nil when it wasn't measured.
+	Resources *protocol.RunResources `json:"-"`
 	// Phases is where the run's time went (PhaseQueued, PhaseSync, …),
 	// summed over its attempts. A phase the run never reached is absent.
 	Phases map[string]time.Duration `json:"-"`
@@ -1207,6 +1210,7 @@ func runOnce(ctx context.Context, cfg *config.Config, ws *Workspace, o Options, 
 		return res, nil, ""
 	}
 	res.ExitCode, res.TimedOut = result.ExitCode, result.TimedOut
+	res.Resources = result.Resources
 	recordRunMemory(r, memWorkload, result)
 	// An interrupt (Ctrl-C, SIGTERM) at any point up to the final result
 	// makes the run interrupted: 130, never a success.
@@ -1252,7 +1256,7 @@ func runOnce(ctx context.Context, cfg *config.Config, ws *Workspace, o Options, 
 		res.SetupFailed = true
 		o.Rep.Warn("SETUP_FAILED", "%s", msg)
 	} else if result.TimedOut {
-		o.Rep.Warn("TIMEOUT", "command exceeded %s and was terminated (raise with --timeout)", o.Timeout)
+		timeoutWarning(o.Rep, o.Timeout, result.Resources)
 	}
 	if result.OOMKilled {
 		res.OOMKilled = true
@@ -2336,6 +2340,25 @@ func instanceState(lease *Lease) vmState {
 // false when it can't tell.
 func instanceRunning(lease *Lease) bool {
 	return instanceState(lease) == vmRunning
+}
+
+// timeoutWarning warns that the command hit its timeout, naming the VM's
+// load when it was oversubscribed while the command ran (#354). When its
+// tasks measurably waited for a CPU too, the warning says the command
+// likely ran slowly, and its event carries "contended": true, so an agent
+// can rerun it before debugging a hang.
+func timeoutWarning(rep ui.Reporter, timeout time.Duration, r *protocol.RunResources) {
+	msg := fmt.Sprintf("command exceeded %s and was terminated (raise with --timeout)", timeout)
+	note := r.LoadNote()
+	switch {
+	case note == "":
+		rep.Warn("TIMEOUT", "%s", msg)
+	case !r.Contended():
+		rep.Warn("TIMEOUT", "%s; the VM averaged %s while it ran", msg, note)
+	default:
+		ui.WarnFields(rep, "TIMEOUT", map[string]any{"contended": true},
+			"%s; the VM averaged %s while it ran, with tasks waiting for a CPU %.0f%% of the time, so it likely ran far slower than usual", msg, note, *r.CPUPSISomeMean)
+	}
 }
 
 // oomMessage explains an OOM_KILLED result; limitMB is the memory pool's
