@@ -97,9 +97,10 @@ func TestAdmissionHeldBackForCPU(t *testing.T) {
 	}
 }
 
-// A full runner says so without a CPU reason, whatever its load. An
+// A full runner says it is full, and, when its CPUs are over the job's
+// limit too, that they are (so the hold outlasts a slot that frees). An
 // overflow request finds room beside jobs that only prepare, and is held
-// back for CPU there, until every token it may take is held.
+// back for CPU alone there, until every token it may take is held.
 func TestFullRunnerIsNotHeldForCPU(t *testing.T) {
 	root := t.TempDir()
 	setLoad := fakeLoad(t, 8, 2)
@@ -109,14 +110,17 @@ func TestFullRunnerIsNotHeldForCPU(t *testing.T) {
 			t.Fatalf("job %d refused", i+1)
 		}
 	}
-	setLoad(30)
 	if s, b := cpuJob(t, root, a); s != nil || b.CPU != nil || len(b.Holders) != 4 {
-		t.Fatalf("full runner answered %+v", b)
+		t.Fatalf("full, cool runner answered %+v", b)
+	}
+	setLoad(30)
+	if s, b := cpuJob(t, root, a); s != nil || b.CPU == nil || !b.CPU.Full || b.CPU.Load1 != 30 || len(b.Holders) != 4 {
+		t.Fatalf("full, hot runner answered %+v", b)
 	}
 	over := a
 	over.Overflow = true
-	if s, b := cpuJob(t, root, over); s != nil || b.CPU == nil || b.CPU.CPUs != 8 || b.CPU.Load1 != 30 {
-		t.Fatalf("overflow beside preparing jobs at load 30: %+v, want held back for CPU", b)
+	if s, b := cpuJob(t, root, over); s != nil || b.CPU == nil || b.CPU.Full || b.CPU.CPUs != 8 || b.CPU.Load1 != 30 || b.CPU.Limit != 1.5 {
+		t.Fatalf("overflow beside preparing jobs at load 30: %+v, want held back for CPU alone", b)
 	}
 	setLoad(2)
 	for i := 4; i < protocol.AdmitLimit(4); i++ {
@@ -125,8 +129,8 @@ func TestFullRunnerIsNotHeldForCPU(t *testing.T) {
 		}
 	}
 	setLoad(30)
-	if s, b := cpuJob(t, root, over); s != nil || b.CPU != nil {
-		t.Fatalf("every token held: %+v, want full, not held back for CPU", b)
+	if s, b := cpuJob(t, root, over); s != nil || b.CPU == nil || !b.CPU.Full {
+		t.Fatalf("every token held: %+v, want full (and hot)", b)
 	}
 }
 

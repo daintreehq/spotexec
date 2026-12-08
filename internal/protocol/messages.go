@@ -174,6 +174,10 @@ type CPULoad struct {
 	Load1 float64 `json:"load1"`
 	CPUs  int     `json:"cpus"`
 	Limit float64 `json:"limit"`
+	// Full: the runner had no room for the job either, so its CPUs alone
+	// don't hold it back; the load is still over the limit, and would
+	// hold the job back once a slot frees.
+	Full bool `json:"full,omitempty"`
 }
 
 // String says what the load is, as a wait explains it.
@@ -259,8 +263,8 @@ func RunningJobs(holders []Holder) int {
 // Waiting is sent periodically while blocked on a full runner.
 type Waiting struct {
 	Holders []Holder `json:"holders"`
-	// CPU: the runner has room, but its CPUs are over the job's limit
-	// (Acquire.MaxCPUPressure); nil when it is full.
+	// CPU: the runner's CPUs are over the job's limit
+	// (Acquire.MaxCPUPressure), as in Busy.
 	CPU *CPULoad `json:"cpu,omitempty"`
 }
 
@@ -285,9 +289,10 @@ type Acquired struct {
 // Busy is returned when Wait=false and nothing is free.
 type Busy struct {
 	Holders []Holder `json:"holders"`
-	// CPU: the runner had room, but its CPUs are over the job's limit
-	// (Acquire.MaxCPUPressure), so it took no new job, overflow included;
-	// nil when it is full.
+	// CPU: the runner's CPUs are over the job's limit
+	// (Acquire.MaxCPUPressure) beside the jobs it holds: it took no new
+	// job for that, overflow included, or, with CPU.Full, it had no room
+	// either. nil when they aren't (or the gate is off).
 	CPU *CPULoad `json:"cpu,omitempty"`
 }
 

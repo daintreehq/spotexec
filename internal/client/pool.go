@@ -784,7 +784,9 @@ func (p *Pool) observeBusy(ctx context.Context, id string, o Outcome, launchedAt
 			st.markReady(id, now)
 			n.SawFull = true
 			n.BusyUntil, n.SuspectUntil, n.Failures, n.Reached = now.Add(busyHintFor), time.Time{}, 0, now
-			n.BusyCPU = cpu != nil
+			// Full and hot renews the sample but hides the VM from every
+			// job, as any full VM's hint does.
+			n.BusyCPU = cpu != nil && !cpu.Full
 			if cpu != nil {
 				n.CPULoad1, n.CPUs, n.CPUAt = cpu.Load1, cpu.CPUs, now
 			}

@@ -130,7 +130,7 @@ capacity:
 			return s.c.Send(protocol.TypeBusy, protocol.Busy{Holders: readHolders(s.layout), CPU: cpu})
 		}
 		if a.QueueMS > 0 && time.Now().After(deadline) {
-			if cpu != nil {
+			if cpu != nil && !cpu.Full {
 				return perr(protocol.CodeQueueTimeout, "no slot within %s: the runner's CPUs were over max_cpu_pressure (%s)", time.Duration(a.QueueMS)*time.Millisecond, cpu)
 			}
 			return perr(protocol.CodeQueueTimeout, "no free slot within %s", time.Duration(a.QueueMS)*time.Millisecond)
@@ -484,18 +484,26 @@ func (s *Session) reserveCapacity(a protocol.Acquire, own int, only bool, holder
 			// their commands: jobs still preparing leave room. A plain
 			// request also takes only tokens 1..n, as before.
 			hs := recorded(readHolders(s.layout))
-			if len(hs) >= n && (!a.Overflow || running(hs) >= n) {
-				continue
-			}
 			top := n
 			if a.Overflow {
 				top = admit
 			}
-			// Room, but CPUs over the job's limit: no new job beside the
-			// ones held (#353), overflow included. A runner whose every
-			// token is held is full, whatever its load.
-			if c, over := admitCPU(a, hs); over && len(hs) < top {
+			// CPUs over the job's limit: no new job beside the ones held
+			// (#353), overflow included. A full runner (every token it may
+			// give held) says so too, as full: the hold outlasts a slot
+			// that frees there.
+			c, over := admitCPU(a, hs)
+			cpu = nil
+			if over {
 				cpu = c
+			}
+			if (len(hs) >= n && (!a.Overflow || running(hs) >= n)) || len(hs) >= top {
+				if cpu != nil {
+					cpu.Full = true
+				}
+				continue
+			}
+			if over {
 				break
 			}
 			for i := 1; i <= top; i++ {

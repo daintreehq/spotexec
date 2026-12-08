@@ -139,8 +139,17 @@ func TestCPUHeldVMHoldsNoLaunch(t *testing.T) {
 			t.Fatalf("%s: %+v %v, want a launch", c.name, d, err)
 		}
 	}
-	// A sample no probe has renewed for cpuHeldFor no longer counts.
+	// A VM that is full as well as hot renews the sample: its releases
+	// still hold nothing back.
 	p := fullFleet(t, 1, time.Second, now.Add(10*time.Second), now.Add(20*time.Second))
+	full := *hotCPU
+	full.Full = true
+	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, &full)
+	if d, _ := p.Plan(ctx, 0); !d.Launch || d.Held {
+		t.Fatalf("full and hot: %+v, want a launch", d)
+	}
+	// A sample no probe has renewed for cpuHeldFor no longer counts.
+	p = fullFleet(t, 1, time.Second, now.Add(10*time.Second), now.Add(20*time.Second))
 	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotCPU)
 	p.loaded(t, func(st *poolState) { st.Notes["i-0"].CPUAt = time.Now().Add(-cpuHeldFor - time.Second) })
 	if d, _ := p.Plan(ctx, 0); !d.Held {
@@ -187,11 +196,21 @@ func TestCPUHintHidesVMOnlyFromHeldJobs(t *testing.T) {
 	if c, r := visible(&off); c != 0 || r != 0 {
 		t.Fatalf("a full VM offered with the gate off: candidates %d, ranked %d", c, r)
 	}
-	// A connection cooldown after a CPU hold hides the VM from every job.
-	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotCPU)
-	p.observeBusy(ctx, "i-0", outRefused, time.Now(), nil)
+	// A full VM that is hot too hides from every job.
+	full := *hotCPU
+	full.Full = true
+	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, &full)
 	if c, r := visible(&off); c != 0 || r != 0 {
-		t.Fatalf("a cooldown after a CPU hold ignored with the gate off: candidates %d, ranked %d", c, r)
+		t.Fatalf("a full, hot VM offered with the gate off: candidates %d, ranked %d", c, r)
+	}
+	// A connection or boot cooldown after a CPU hold hides the VM from
+	// every job.
+	for _, o := range []Outcome{outRefused, OutBooting} {
+		p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotCPU)
+		p.observeBusy(ctx, "i-0", o, time.Now(), nil)
+		if c, r := visible(&off); c != 0 || r != 0 {
+			t.Fatalf("outcome %v: a cooldown after a CPU hold ignored with the gate off: candidates %d, ranked %d", o, c, r)
+		}
 	}
 	p.observeBusy(ctx, "i-0", OutAcquired, time.Time{}, nil)
 	p.loaded(t, func(st *poolState) {

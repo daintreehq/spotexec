@@ -1154,7 +1154,7 @@ func describeHolders(h []protocol.Holder) string {
 type cpuHolds []string
 
 func (c *cpuHolds) saw(name string, l *protocol.CPULoad) {
-	if l != nil {
+	if l != nil && !l.Full {
 		*c = append(*c, name+" "+l.String())
 	}
 }
@@ -1237,7 +1237,7 @@ func tryAcquire(ctx context.Context, req AcquireRequest, r *config.Runner, p pro
 		case protocol.TypeWaiting:
 			var w protocol.Waiting
 			_ = env.Unmarshal(&w)
-			if w.CPU != nil {
+			if w.CPU != nil && !w.CPU.Full {
 				req.Rep.Status("waiting for CPU on %s: %s %s", r.Name, w.CPU, ui.Dur(time.Since(start)))
 			} else {
 				req.Rep.Status("waiting for a slot on %s (%s) %s", r.Name, describeHolders(w.Holders), ui.Dur(time.Since(start)))
