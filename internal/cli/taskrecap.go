@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/daintreehq/spotexec/internal/client"
+	"github.com/daintreehq/spotexec/internal/protocol"
 	"github.com/daintreehq/spotexec/internal/ui"
 )
 
@@ -31,6 +32,8 @@ type partOutcome struct {
 	// oom: it failed because a process in its container was OOM killed
 	// (exit client.ExitOOM).
 	oom bool
+	// load: how busy its VM was while its command ran (nil when unknown).
+	load *protocol.RunResources
 }
 
 // conflictNote is a summary line's " · N conflicts", empty for none.
@@ -42,6 +45,17 @@ func conflictNote(n int) string {
 }
 
 func (o partOutcome) conflictNote() string { return conflictNote(o.conflicts) }
+
+// loadNote is a summary line's " · VM load 28.1 on 8 vCPUs (3.5×)" when
+// the VM ran well past its CPUs while the command ran (#354), so a slow
+// run, or a timeout, reads as the VM's rather than the command's; empty
+// otherwise.
+func loadNote(r *protocol.RunResources) string {
+	if n := r.LoadNote(); n != "" {
+		return " · VM " + n
+	}
+	return ""
+}
 
 // totalConflicts is the write-back conflicts of every part.
 func totalConflicts(outs []partOutcome) int {
@@ -106,7 +120,7 @@ func (o partOutcome) doneLine(deps time.Duration) string {
 	if deps > 0 {
 		line += fmt.Sprintf(" · installed dependencies (%s)", ui.Dur(deps))
 	}
-	line += o.conflictNote()
+	line += o.conflictNote() + loadNote(o.load)
 	if o.code != 0 {
 		line += fmt.Sprintf(" · exit %d", o.code)
 	}
@@ -119,7 +133,7 @@ func (o partOutcome) recapLine() string {
 	if status == partStopped {
 		status += " (fail_fast)"
 	}
-	line := fmt.Sprintf("%s · %s · %s%s", o.part.label, status, ui.Dur(o.took), o.where()) + o.conflictNote()
+	line := fmt.Sprintf("%s · %s · %s%s", o.part.label, status, ui.Dur(o.took), o.where()) + o.conflictNote() + loadNote(o.load)
 	if o.code != 0 && o.status != partStopped {
 		line += fmt.Sprintf(" · exit %d", o.code)
 	}

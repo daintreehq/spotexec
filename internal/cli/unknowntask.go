@@ -193,6 +193,10 @@ type watchReporter struct {
 	watch *notFoundWatch
 }
 
+func (r watchReporter) WarnFields(code string, fields map[string]any, format string, args ...any) {
+	ui.WarnFields(r.Reporter, code, fields, format, args...)
+}
+
 func (r watchReporter) Event(name string, fields map[string]any) {
 	if name == "retry" {
 		r.watch.reset()

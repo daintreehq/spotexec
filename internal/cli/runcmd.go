@@ -715,6 +715,7 @@ func (f *runFlags) execute(l *loaded, s runSpec) (code int) {
 	if s.syncOnly && res.Image != "" {
 		summary += " · image " + res.Image
 	}
+	summary += loadNote(res.Resources)
 	switch {
 	case res.Canceled:
 		// Even if the command handled the signal and exited 0: it was cut
@@ -1163,12 +1164,12 @@ func (f *runFlags) runTask(l *loaded, name string, args []string) int {
 			subStart := time.Now()
 			res, err := client.Run(subCtx[i], l.cfg, l.ws, o)
 			interrupted := ctx.Err() != nil
-			out := partOutcome{part: part, code: res.ExitCode, runner: res.Runner, slot: res.Slot, conflicts: len(res.Conflicts), oom: res.OOMKilled}
+			out := partOutcome{part: part, code: res.ExitCode, runner: res.Runner, slot: res.Slot, conflicts: len(res.Conflicts), oom: res.OOMKilled, load: res.Resources}
 			if err != nil && subCtx[i].Err() == nil && f.fallsBack(l, o, res, err) {
 				sr.Warn("LOCAL_FALLBACK", "no runner available (%v); running %s locally", err, part.label)
 				localStart := time.Now()
 				out.code, err = runLocal(subCtx[i], intrs[i], l, o, sr, i, len(parts)), nil
-				out.runner, out.slot, out.local, out.oom = "", 0, true, false
+				out.runner, out.slot, out.local, out.oom, out.load = "", 0, true, false, nil
 				interrupted = ctx.Err() != nil
 				rec.localPhase(rp, time.Since(localStart))
 			}
@@ -1324,9 +1325,13 @@ func (t *taskReporter) Event(name string, fields map[string]any) {
 }
 
 func (t *taskReporter) Warn(code, format string, args ...any) {
+	t.WarnFields(code, nil, format, args...)
+}
+
+func (t *taskReporter) WarnFields(code string, fields map[string]any, format string, args ...any) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.Reporter.Warn(code, format, args...)
+	ui.WarnFields(t.Reporter, code, fields, format, args...)
 }
 
 // event is Event for a caller already holding the lock.
