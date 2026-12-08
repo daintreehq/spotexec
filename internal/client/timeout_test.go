@@ -16,7 +16,9 @@ import (
 // event contended; any other timeout reads as before.
 func TestTimeoutWarning(t *testing.T) {
 	psi := 64.0
-	busy := &protocol.RunResources{VCPUs: 8, LoadAvgMean: 28.1, LoadAvgPeak: 31, CPUPSISomeMean: &psi, SampledMS: 900_000, Samples: 181}
+	busy := &protocol.RunResources{VCPUs: 8, LoadAvgMean: 28.1, LoadAvgPeak: 31, CPUPSISomeMean: &psi, CPUPSISampledMS: 900_000, SampledMS: 900_000, Samples: 181}
+	low := 2.0
+	disk := &protocol.RunResources{VCPUs: 8, LoadAvgMean: 28.1, LoadAvgPeak: 31, CPUPSISomeMean: &low, CPUPSISampledMS: 900_000, SampledMS: 900_000, Samples: 181}
 	quiet := &protocol.RunResources{VCPUs: 8, LoadAvgMean: 6, SampledMS: 900_000, Samples: 181}
 	for _, c := range []struct {
 		name      string
@@ -24,7 +26,8 @@ func TestTimeoutWarning(t *testing.T) {
 		message   string
 		contended bool
 	}{
-		{"oversubscribed", busy, "command exceeded 15m0s and was terminated (raise with --timeout); the VM averaged load 28.1 on 8 vCPUs (3.5×) while it ran, so it likely ran far slower than usual", true},
+		{"contended", busy, "command exceeded 15m0s and was terminated (raise with --timeout); the VM averaged load 28.1 on 8 vCPUs (3.5×) while it ran, with tasks waiting for a CPU 64% of the time, so it likely ran far slower than usual", true},
+		{"loaded by the disk", disk, "command exceeded 15m0s and was terminated (raise with --timeout); the VM averaged load 28.1 on 8 vCPUs (3.5×) while it ran", false},
 		{"quiet VM", quiet, "command exceeded 15m0s and was terminated (raise with --timeout)", false},
 		{"unmeasured", nil, "command exceeded 15m0s and was terminated (raise with --timeout)", false},
 	} {

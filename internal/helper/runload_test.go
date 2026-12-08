@@ -3,6 +3,7 @@ package helper
 import (
 	"errors"
 	"os"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ func TestParseLoadAvgAndPSI(t *testing.T) {
 	if v, ok := parseLoadAvg("28.13 20.01 9.50 30/1200 4242\n"); !ok || v != 28.13 {
 		t.Errorf("loadavg: %v %v", v, ok)
 	}
-	for _, bad := range []string{"", "x 1 2", "-1 0 0", "NaN 0 0"} {
+	for _, bad := range []string{"", "x 1 2", "-1 0 0", "NaN 0 0", "+Inf 0 0"} {
 		if _, ok := parseLoadAvg(bad); ok {
 			t.Errorf("loadavg %q parsed", bad)
 		}
@@ -60,12 +61,22 @@ func TestLoadAgg(t *testing.T) {
 		t.Errorf("load: %+v", r)
 	}
 	// 3s stalled over 10s measured; the peak interval 50%.
-	if r.CPUPSISomeMean == nil || *r.CPUPSISomeMean != 30 || *r.CPUPSISomePeak != 50 {
-		t.Errorf("cpu psi: %v %v", r.CPUPSISomeMean, r.CPUPSISomePeak)
+	if r.CPUPSISomeMean == nil || *r.CPUPSISomeMean != 30 || *r.CPUPSISomePeak != 50 || r.CPUPSISampledMS != 10_000 {
+		t.Errorf("cpu psi: %v %v over %d ms", r.CPUPSISomeMean, r.CPUPSISomePeak, r.CPUPSISampledMS)
 	}
 	// Memory was read at 0s, 5s and 10s: a measured zero.
 	if r.MemoryPSIFullMean == nil || *r.MemoryPSIFullMean != 0 || *r.MemoryPSIFullPeak != 0 {
 		t.Errorf("memory psi: %v %v", r.MemoryPSIFullMean, r.MemoryPSIFullPeak)
+	}
+
+	// The mean weighs each interval by its length: 2s fully stalled and 8s
+	// not at all is 20%, not the 50% of averaging the two.
+	var w loadAgg
+	w.add(loadSample{at: at(0), load: 1, loadOK: true, cpuSome: 0, cpuOK: true})
+	w.add(loadSample{at: at(2), load: 1, loadOK: true, cpuSome: 2_000_000, cpuOK: true})
+	w.add(loadSample{at: at(10), load: 1, loadOK: true, cpuSome: 2_000_000, cpuOK: true})
+	if r := w.result(1, 1); r.CPUPSISomeMean == nil || *r.CPUPSISomeMean != 20 || *r.CPUPSISomePeak != 100 {
+		t.Errorf("weighted: %v %v", r.CPUPSISomeMean, r.CPUPSISomePeak)
 	}
 
 	// Nothing readable (not Linux): no summary at all.
@@ -83,8 +94,8 @@ func TestLoadAgg(t *testing.T) {
 	}
 }
 
-// fakeProc makes the sampler read fixed /proc contents whose load and CPU
-// stall counter grow with every read.
+// fakeProc makes the sampler read fixed /proc contents (load 16, no CPU
+// stall), counting the load reads.
 func fakeProc(t *testing.T) *atomic.Int64 {
 	t.Helper()
 	oldRead, oldEvery := readProcFile, loadSampleEvery
@@ -109,9 +120,17 @@ func TestWatchLoad(t *testing.T) {
 	reads := fakeProc(t)
 	loadSampleEvery = 20 * time.Millisecond
 	stop := watchLoad(8, 2)
-	time.Sleep(110 * time.Millisecond)
+	for deadline := time.Now().Add(10 * time.Second); reads.Load() < 2; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the sampler never ticked")
+		}
+	}
+	before := reads.Load()
 	r := stop()
 	n := reads.Load()
+	if n <= before {
+		t.Fatal("no sample at the stop")
+	}
 	if r == nil || r.LoadAvgMean != 16 || r.VCPUs != 8 || r.CPUsShare != 2 || int64(r.Samples) != n || n < 3 {
 		t.Fatalf("summary %+v after %d reads", r, n)
 	}
@@ -125,6 +144,25 @@ func TestWatchLoad(t *testing.T) {
 	readProcFile = func(string) ([]byte, error) { return nil, errors.New("no /proc") }
 	if r := watchLoad(8, 1)(); r != nil {
 		t.Fatalf("summary without /proc: %+v", r)
+	}
+}
+
+// The VM's CPUs are its online ones, whatever the helper's own affinity.
+func TestVMCPUs(t *testing.T) {
+	old := readProcFile
+	t.Cleanup(func() { readProcFile = old })
+	readProcFile = func(name string) ([]byte, error) {
+		if name == "/sys/devices/system/cpu/online" {
+			return []byte("0-5,8-9\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	if n := vmCPUs(); n != 8 {
+		t.Errorf("vmCPUs %d, want 8", n)
+	}
+	readProcFile = func(string) ([]byte, error) { return nil, os.ErrNotExist }
+	if n := vmCPUs(); n != runtime.NumCPU() {
+		t.Errorf("without the list: %d", n)
 	}
 }
 

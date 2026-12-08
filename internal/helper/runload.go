@@ -3,6 +3,7 @@ package helper
 import (
 	"math"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -19,7 +20,7 @@ import (
 var (
 	// loadSampleEvery is how often a running command's VM load is sampled.
 	loadSampleEvery = 5 * time.Second
-	// readProcFile reads a /proc file (a variable for tests).
+	// readProcFile reads a /proc or /sys file (a variable for tests).
 	readProcFile = os.ReadFile
 )
 
@@ -108,14 +109,14 @@ func (p *psiShare) add(at time.Time, total uint64, ok bool) {
 }
 
 // result is the mean and peak share (percent), or nils when no interval
-// was measured.
-func (p *psiShare) result() (mean, peak *float64) {
+// was measured, and how long was measured.
+func (p *psiShare) result() (mean, peak *float64, measured time.Duration) {
 	if p.measured <= 0 {
-		return nil, nil
+		return nil, nil, 0
 	}
 	m := round2(min(100*float64(p.stalled)/float64(p.measured), 100))
 	k := round2(p.peak)
-	return &m, &k
+	return &m, &k, p.measured
 }
 
 // loadAgg summarizes a command's load samples.
@@ -151,12 +152,25 @@ func (a *loadAgg) result(vcpus, share int) *protocol.RunResources {
 		LoadAvgMean: round2(a.sum / float64(a.n)), LoadAvgPeak: round2(a.peak),
 		SampledMS: a.last.Sub(a.first).Milliseconds(), Samples: a.n,
 	}
-	r.CPUPSISomeMean, r.CPUPSISomePeak = a.cpu.result()
-	r.MemoryPSIFullMean, r.MemoryPSIFullPeak = a.mem.result()
+	var cpuMeasured time.Duration
+	r.CPUPSISomeMean, r.CPUPSISomePeak, cpuMeasured = a.cpu.result()
+	r.CPUPSISampledMS = cpuMeasured.Milliseconds()
+	r.MemoryPSIFullMean, r.MemoryPSIFullPeak, _ = a.mem.result()
 	return r
 }
 
 func round2(v float64) float64 { return math.Round(v*100) / 100 }
+
+// vmCPUs is the VM's online CPUs, which its load average is spread over:
+// not the helper's own (an affinity mask can narrow those).
+func vmCPUs() int {
+	if b, err := readProcFile("/sys/devices/system/cpu/online"); err == nil {
+		if cpus, err := parseCPUList(string(b)); err == nil && len(cpus) > 0 {
+			return len(cpus)
+		}
+	}
+	return runtime.NumCPU()
+}
 
 // watchLoad samples the VM's load from now until the returned stop is
 // called, which takes a last sample and returns the summary (nil when the

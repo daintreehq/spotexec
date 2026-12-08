@@ -28,6 +28,9 @@ func TestPartLinesNameAnOversubscribedVM(t *testing.T) {
 		t.Errorf("done: %q", got)
 	}
 	o.status, o.code = partFailed, 124
+	if got := o.doneLine(0); got != "unit 1/2 · 1m30s on aws#3 · VM load 28.1 on 8 vCPUs (3.5×) · exit 124" {
+		t.Errorf("done, failed: %q", got)
+	}
 	if got := o.recapLine(); got != "unit 1/2 · failed · 1m30s on aws#3 · VM load 28.1 on 8 vCPUs (3.5×) · exit 124" {
 		t.Errorf("recap: %q", got)
 	}

@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -528,7 +527,7 @@ func (s *Session) exec(e protocol.Exec) error {
 		// runs on another machine.
 		var stopLoad func() *protocol.RunResources
 		if measure && (e.Container == nil || dockerRemote(s.lastContainer.d.info) == "") {
-			stopLoad = watchLoad(runtime.NumCPU(), s.cpuShare())
+			stopLoad = watchLoad(vmCPUs(), s.cpuShare())
 		}
 		pr = s.runProc(script, dir, runEnv, timeout, grace, e.SpotWatch, out)
 		if stopLoad != nil {

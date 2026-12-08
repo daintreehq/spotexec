@@ -2342,18 +2342,23 @@ func instanceRunning(lease *Lease) bool {
 	return instanceState(lease) == vmRunning
 }
 
-// timeoutWarning warns that the command hit its timeout. When the VM was
-// oversubscribed while it ran (#354), the warning says so and its event
-// carries "contended": true: the command most likely ran slowly rather than
-// hung, and a rerun on a quieter VM is the first thing to try.
+// timeoutWarning warns that the command hit its timeout, naming the VM's
+// load when it was oversubscribed while the command ran (#354). When its
+// tasks measurably waited for a CPU too, the warning says the command
+// likely ran slowly, and its event carries "contended": true, so an agent
+// can rerun it before debugging a hang.
 func timeoutWarning(rep ui.Reporter, timeout time.Duration, r *protocol.RunResources) {
 	msg := fmt.Sprintf("command exceeded %s and was terminated (raise with --timeout)", timeout)
 	note := r.LoadNote()
-	if note == "" {
+	switch {
+	case note == "":
 		rep.Warn("TIMEOUT", "%s", msg)
-		return
+	case !r.Contended():
+		rep.Warn("TIMEOUT", "%s; the VM averaged %s while it ran", msg, note)
+	default:
+		ui.WarnFields(rep, "TIMEOUT", map[string]any{"contended": true},
+			"%s; the VM averaged %s while it ran, with tasks waiting for a CPU %.0f%% of the time, so it likely ran far slower than usual", msg, note, *r.CPUPSISomeMean)
 	}
-	ui.WarnFields(rep, "TIMEOUT", map[string]any{"contended": true}, "%s; the VM averaged %s while it ran, so it likely ran far slower than usual", msg, note)
 }
 
 // oomMessage explains an OOM_KILLED result; limitMB is the memory pool's

@@ -513,6 +513,9 @@ type RunResources struct {
 	CPUPSISomePeak    *float64 `json:"cpu_psi_some_peak,omitempty"`
 	MemoryPSIFullMean *float64 `json:"memory_psi_full_mean,omitempty"`
 	MemoryPSIFullPeak *float64 `json:"memory_psi_full_peak,omitempty"`
+	// CPUPSISampledMS is how much of the window CPU PSI covered (reads
+	// that failed leave gaps).
+	CPUPSISampledMS int64 `json:"cpu_psi_sampled_ms,omitempty"`
 	// SampledMS is how long the load was sampled over, and Samples how
 	// many readings of it there were.
 	SampledMS int64 `json:"sampled_ms"`
@@ -521,9 +524,10 @@ type RunResources struct {
 
 // Contention thresholds: a VM counts as oversubscribed when its mean load
 // was at least OversubscribedLoad times its CPUs over at least
-// ContentionMinWindow, unless CPU PSI, when measured, shows tasks rarely
-// waited for a CPU (under ContentionMinCPUPSI percent of the time): then
-// the load came from tasks waiting on something else (disk, network).
+// ContentionMinWindow. Load counts tasks waiting on the disk too, so a
+// command counts as contended (likely slowed by waiting for a CPU) only
+// when CPU PSI, measured over at least that window too, shows some task
+// waiting for a CPU at least ContentionMinCPUPSI percent of the time.
 const (
 	OversubscribedLoad  = 1.5
 	ContentionMinCPUPSI = 10.0
@@ -538,16 +542,21 @@ func (r *RunResources) LoadRatio() float64 {
 	return r.LoadAvgMean / float64(r.VCPUs)
 }
 
-// Oversubscribed reports whether the VM ran well past its CPUs while the
-// command ran (see OversubscribedLoad).
+// Oversubscribed reports whether the VM's load ran well past its CPUs
+// while the command ran (see OversubscribedLoad).
 func (r *RunResources) Oversubscribed() bool {
-	if r == nil || r.Samples < 2 || time.Duration(r.SampledMS)*time.Millisecond < ContentionMinWindow {
-		return false
-	}
-	if r.LoadRatio() < OversubscribedLoad {
-		return false
-	}
-	return r.CPUPSISomeMean == nil || *r.CPUPSISomeMean >= ContentionMinCPUPSI
+	return r != nil && r.Samples >= 2 && time.Duration(r.SampledMS)*time.Millisecond >= ContentionMinWindow &&
+		r.LoadRatio() >= OversubscribedLoad
+}
+
+// Contended reports whether the VM was oversubscribed and its tasks
+// measurably waited for a CPU (see ContentionMinCPUPSI): the command most
+// likely ran slower than it would have on a quieter VM. The VM's load
+// includes the command's own processes, so it may be the command's own
+// parallelism that loaded it.
+func (r *RunResources) Contended() bool {
+	return r.Oversubscribed() && r.CPUPSISomeMean != nil && *r.CPUPSISomeMean >= ContentionMinCPUPSI &&
+		time.Duration(r.CPUPSISampledMS)*time.Millisecond >= ContentionMinWindow
 }
 
 // LoadNote describes the VM's mean load, as "load 28.1 on 8 vCPUs

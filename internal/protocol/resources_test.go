@@ -9,32 +9,42 @@ import (
 func f64(v float64) *float64 { return &v }
 
 // A VM counts as oversubscribed when its mean load was well past its CPUs
-// over a long enough window, unless CPU PSI shows tasks rarely waited for
-// a CPU (the load then came from tasks waiting on I/O).
+// over a long enough window; a command counts as contended only when CPU
+// PSI, measured over that window too, shows tasks waiting for a CPU (load
+// alone also counts tasks waiting on the disk).
 func TestRunResourcesOversubscribed(t *testing.T) {
-	busy := RunResources{VCPUs: 8, LoadAvgMean: 28.1, LoadAvgPeak: 31, SampledMS: 900_000, Samples: 181, CPUPSISomeMean: f64(64)}
+	busy := RunResources{VCPUs: 8, LoadAvgMean: 28.1, LoadAvgPeak: 31, SampledMS: 900_000, Samples: 181, CPUPSISomeMean: f64(64), CPUPSISampledMS: 900_000}
+	with := func(f func(r *RunResources)) *RunResources { r := busy; f(&r); return &r }
+	const note = "load 28.1 on 8 vCPUs (3.5×)"
 	for _, c := range []struct {
-		name string
-		r    *RunResources
-		want string
+		name      string
+		r         *RunResources
+		note      string
+		contended bool
 	}{
-		{"unmeasured", nil, ""},
-		{"busy", &busy, "load 28.1 on 8 vCPUs (3.5×)"},
-		{"no PSI", func() *RunResources { r := busy; r.CPUPSISomeMean = nil; return &r }(), "load 28.1 on 8 vCPUs (3.5×)"},
-		{"waiting on I/O", func() *RunResources { r := busy; r.CPUPSISomeMean = f64(9.9); return &r }(), ""},
-		{"PSI at the line", func() *RunResources { r := busy; r.CPUPSISomeMean = f64(10); return &r }(), "load 28.1 on 8 vCPUs (3.5×)"},
-		{"just under", &RunResources{VCPUs: 8, LoadAvgMean: 11.99, SampledMS: 60_000, Samples: 13}, ""},
-		{"at the line", &RunResources{VCPUs: 8, LoadAvgMean: 12, SampledMS: 60_000, Samples: 13}, "load 12.0 on 8 vCPUs (1.5×)"},
-		{"one vCPU", &RunResources{VCPUs: 1, LoadAvgMean: 4, SampledMS: 60_000, Samples: 13}, "load 4.0 on 1 vCPU (4.0×)"},
-		{"too short", &RunResources{VCPUs: 8, LoadAvgMean: 40, SampledMS: 9_999, Samples: 3}, ""},
-		{"one sample", &RunResources{VCPUs: 8, LoadAvgMean: 40, SampledMS: 60_000, Samples: 1}, ""},
-		{"CPUs unknown", &RunResources{LoadAvgMean: 40, SampledMS: 60_000, Samples: 13}, ""},
+		{"unmeasured", nil, "", false},
+		{"busy", &busy, note, true},
+		{"no PSI", with(func(r *RunResources) { r.CPUPSISomeMean, r.CPUPSISampledMS = nil, 0 }), note, false},
+		{"waiting on I/O", with(func(r *RunResources) { r.CPUPSISomeMean = f64(9.9) }), note, false},
+		{"PSI at the line", with(func(r *RunResources) { r.CPUPSISomeMean = f64(10) }), note, true},
+		{"PSI over a moment only", with(func(r *RunResources) { r.CPUPSISampledMS = 9_999 }), note, false},
+		{"PSI window at the line", with(func(r *RunResources) { r.CPUPSISampledMS = 10_000 }), note, true},
+		{"just under", &RunResources{VCPUs: 8, LoadAvgMean: 11.99, SampledMS: 60_000, Samples: 13}, "", false},
+		{"at the line", &RunResources{VCPUs: 8, LoadAvgMean: 12, SampledMS: 60_000, Samples: 13}, "load 12.0 on 8 vCPUs (1.5×)", false},
+		{"one vCPU", &RunResources{VCPUs: 1, LoadAvgMean: 4, SampledMS: 60_000, Samples: 13}, "load 4.0 on 1 vCPU (4.0×)", false},
+		{"too short", with(func(r *RunResources) { r.SampledMS = 9_999 }), "", false},
+		{"window at the line", with(func(r *RunResources) { r.SampledMS = 10_000 }), note, true},
+		{"one sample", with(func(r *RunResources) { r.Samples = 1 }), "", false},
+		{"CPUs unknown", with(func(r *RunResources) { r.VCPUs = 0 }), "", false},
 	} {
-		if got := c.r.LoadNote(); got != c.want {
-			t.Errorf("%s: LoadNote %q, want %q", c.name, got, c.want)
+		if got := c.r.LoadNote(); got != c.note {
+			t.Errorf("%s: LoadNote %q, want %q", c.name, got, c.note)
 		}
-		if got := c.r.Oversubscribed(); got != (c.want != "") {
+		if got := c.r.Oversubscribed(); got != (c.note != "") {
 			t.Errorf("%s: Oversubscribed %v", c.name, got)
+		}
+		if got := c.r.Contended(); got != c.contended {
+			t.Errorf("%s: Contended %v, want %v", c.name, got, c.contended)
 		}
 	}
 }
@@ -50,14 +60,15 @@ func TestResultResourcesJSON(t *testing.T) {
 	if strings.Contains(string(b), "resources") {
 		t.Fatalf("unmeasured result carries resources: %s", b)
 	}
-	in := Result{Resources: &RunResources{VCPUs: 4, CPUsShare: 1, LoadAvgMean: 2.5, LoadAvgPeak: 3, CPUPSISomeMean: f64(0), CPUPSISomePeak: f64(0), SampledMS: 5000, Samples: 2}}
+	in := Result{Resources: &RunResources{VCPUs: 4, CPUsShare: 1, LoadAvgMean: 2.5, LoadAvgPeak: 3, CPUPSISomeMean: f64(0), CPUPSISomePeak: f64(7.5), CPUPSISampledMS: 4000, SampledMS: 5000, Samples: 2}}
 	b, _ = json.Marshal(in)
 	var out Result
 	if err := json.Unmarshal(b, &out); err != nil {
 		t.Fatal(err)
 	}
 	r := out.Resources
-	if r == nil || r.VCPUs != 4 || r.CPUsShare != 1 || r.LoadAvgMean != 2.5 || r.CPUPSISomeMean == nil || *r.CPUPSISomeMean != 0 || r.MemoryPSIFullMean != nil || r.Samples != 2 {
+	if r == nil || r.VCPUs != 4 || r.CPUsShare != 1 || r.LoadAvgMean != 2.5 || r.CPUPSISomeMean == nil || *r.CPUPSISomeMean != 0 ||
+		r.CPUPSISomePeak == nil || *r.CPUPSISomePeak != 7.5 || r.CPUPSISampledMS != 4000 || r.MemoryPSIFullMean != nil || r.Samples != 2 || r.SampledMS != 5000 || r.LoadAvgPeak != 3 {
 		t.Fatalf("round trip: %s -> %+v", b, r)
 	}
 }
