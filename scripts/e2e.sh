@@ -116,9 +116,9 @@ rm -f .env .env.local
 cd "$REPO"
 
 # cpu_env: a shared job's worker-count variables, and so GNU nproc, follow
-# its share; an --exclusive job gets none and sees every CPU. On a runner
-# with fewer CPUs than slots, no job's share is below its CPUs, so none
-# gets them.
+# its share, CPUs / 3 slots (at least 1); an --exclusive job gets none and
+# sees every CPU. Only a one-CPU runner gives a normal job every CPU, and
+# then it gets none either.
 echo "== cpu_env"
 mkdir "$WORK/cpuenv"
 cd "$WORK/cpuenv"
@@ -126,16 +126,17 @@ git init -q && git config user.email t@t && git config user.name t && git config
 printf 'version = 1\ncpu_env = true\n[setup]\nrun = "echo ${GOMAXPROCS:-unset} > .setup-cpus"\n' > .spotexec.toml
 git add -A && git commit -qm init
 CPU_PROBE='echo "probe $SPOTEXEC_CPUS ${OMP_NUM_THREADS:-unset} ${VITEST_MAX_WORKERS:-unset} $(nproc) $(env -u OMP_NUM_THREADS nproc) $(cat .setup-cpus)"'
-"$SX" -q "$CPU_PROBE" >"$WORK/cpu.out" 2>"$WORK/cpu.err" || true
-"$SX" -q --exclusive "$CPU_PROBE" >"$WORK/cpux.out" 2>"$WORK/cpux.err" || true
+"$SX" -q "$CPU_PROBE" >"$WORK/cpu.out" 2>"$WORK/cpu.err" && c=0 || c=$?
 read -r _ share omp vitest np all setup < <(grep '^probe ' "$WORK/cpu.out") || true
-if [ "${share:-0}" -lt "${all:-0}" ]; then
-  check "cpu_env: a shared job's variables and nproc follow its share" "[ '$omp' = '$share' ] && [ '$vitest' = '$share' ] && [ '$np' = '$share' ] && [ '$setup' = '$share' ]"
+want=$(( ${all:-0} / 3 )); [ "$want" -ge 1 ] || want=1
+if [ "$want" -lt "${all:-0}" ]; then
+  check "cpu_env: a shared job's variables and nproc follow its share" "[ $c = 0 ] && [ '$share' = '$want' ] && [ '$omp' = '$want' ] && [ '$vitest' = '$want' ] && [ '$np' = '$want' ] && [ '$setup' = '$want' ]"
 else
-  check "cpu_env: a job with every CPU gets no variables" "[ '$omp' = unset ] && [ '$vitest' = unset ] && [ '$setup' = unset ]"
+  check "cpu_env: a job with every CPU gets no variables" "[ $c = 0 ] && [ '$share' = '${all:-x}' ] && [ '$omp' = unset ] && [ '$vitest' = unset ] && [ '$setup' = unset ]"
 fi
+"$SX" -q --exclusive "$CPU_PROBE" >"$WORK/cpux.out" 2>"$WORK/cpux.err" && c=0 || c=$?
 read -r _ share omp vitest np all setup < <(grep '^probe ' "$WORK/cpux.out") || true
-check "cpu_env: an --exclusive job gets none and sees every CPU" "[ -n '$all' ] && [ '$share' = '$all' ] && [ '$omp' = unset ] && [ '$vitest' = unset ] && [ '$np' = '$all' ] && [ '$setup' = unset ]"
+check "cpu_env: an --exclusive job gets none and sees every CPU" "[ $c = 0 ] && [ -n '$all' ] && [ '$share' = '$all' ] && [ '$omp' = unset ] && [ '$vitest' = unset ] && [ '$np' = '$all' ] && [ '$setup' = unset ]"
 cd "$REPO"
 
 echo "== non-POSIX login shells (fish, tcsh)"
