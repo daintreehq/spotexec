@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"github.com/daintreehq/spotexec/internal/client"
+	"github.com/daintreehq/spotexec/internal/config"
+	"github.com/daintreehq/spotexec/internal/cpuenv"
 	"github.com/daintreehq/spotexec/internal/ui"
 )
 
@@ -628,5 +631,45 @@ func TestRunLocalWorkspaceWithSpaces(t *testing.T) {
 		if code := runLocal(context.Background(), nil, l, o, rep, 0, 1); code != 0 || out.String() != "ok\n" {
 			t.Errorf("%q ran %q: exit %d, output %q", args, o.Command, code, out.String())
 		}
+	}
+}
+
+// cpu_env on a local fallback: parts running here at once each get their
+// share in the worker-count variables this shell doesn't set, with [env]
+// and the run's own winning; a single part, which has every CPU, gets none.
+func TestLocalEnvCPUEnv(t *testing.T) {
+	n := runtime.NumCPU()
+	if n < 2 {
+		t.Skip("one CPU: no part shares it")
+	}
+	for _, k := range cpuenv.Vars {
+		t.Setenv(k, "") // restores this shell's value afterwards
+		os.Unsetenv(k)
+	}
+	t.Setenv("CARGO_BUILD_JOBS", "9") // this shell's own
+	l := &loaded{cfg: &config.Config{Project: &config.Project{CPUEnv: true, Env: map[string]string{"GOMAXPROCS": "6"}}}, ws: &client.Workspace{Root: t.TempDir()}}
+	last := func(env []string) map[string]string {
+		m := map[string]string{}
+		for _, kv := range env {
+			k, v, _ := strings.Cut(kv, "=")
+			m[k] = v
+		}
+		return m
+	}
+	share := strconv.Itoa(max(1, n/2))
+	env := last(localEnv(l, client.Options{Env: map[string]string{"VITEST_MAX_WORKERS": "1"}}, 1, 2))
+	for k, want := range map[string]string{"OMP_NUM_THREADS": share, "GOMAXPROCS": "6", "CARGO_BUILD_JOBS": "9", "VITEST_MAX_WORKERS": "1", "VITEST_MAX_FORKS": share} {
+		if env[k] != want {
+			t.Errorf("two parts: %s = %q, want %q", k, env[k], want)
+		}
+	}
+	env = last(localEnv(l, client.Options{}, 1, 1))
+	if v, ok := env["OMP_NUM_THREADS"]; ok {
+		t.Errorf("one part: OMP_NUM_THREADS = %q", v)
+	}
+	l.cfg.Project.CPUEnv = false
+	env = last(localEnv(l, client.Options{}, 1, 2))
+	if v, ok := env["OMP_NUM_THREADS"]; ok {
+		t.Errorf("off: OMP_NUM_THREADS = %q", v)
 	}
 }

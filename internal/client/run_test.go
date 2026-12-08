@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/daintreehq/spotexec/internal/config"
+	"github.com/daintreehq/spotexec/internal/cpuenv"
 	"github.com/daintreehq/spotexec/internal/fsid"
 	"github.com/daintreehq/spotexec/internal/transport"
 
@@ -677,6 +678,47 @@ func TestExecFailureNamesHelperErrors(t *testing.T) {
 		}
 		if !errors.Is(err, c.err) {
 			t.Errorf("%s: the cause is no longer wrapped", c.name)
+		}
+	}
+}
+
+func TestLayerEnvCPUEnv(t *testing.T) {
+	t.Setenv("SX_TEST_FWD_PROCS", "5")
+	builtin := func() map[string]string { return map[string]string{"SPOTEXEC_CPUS": "2"} }
+	p := &config.Project{CPUEnv: true, EnvAllow: []string{"SX_TEST_FWD_PROCS"}, Env: map[string]string{"GOMAXPROCS": "6", "SX_TEST_FWD_PROCS": "ignored"}}
+
+	// Shared: every variable nothing set follows the share; [env] wins.
+	env := builtin()
+	layerEnv(env, p, Options{Env: map[string]string{"CARGO_BUILD_JOBS": ""}}, 2, 8)
+	for _, k := range cpuenv.Vars {
+		want := "2"
+		switch k {
+		case "GOMAXPROCS":
+			want = "6"
+		case "CARGO_BUILD_JOBS":
+			want = "" // the run's own, even empty
+		}
+		if v, ok := env[k]; !ok || v != want {
+			t.Errorf("shared: %s = %q (set %v), want %q", k, v, ok, want)
+		}
+	}
+	if env["SX_TEST_FWD_PROCS"] != "ignored" {
+		t.Errorf("[env] doesn't beat env_allow: %q", env["SX_TEST_FWD_PROCS"])
+	}
+
+	// Exclusive (the share is every CPU), or cpu_env off: none of them.
+	for name, c := range map[string]struct {
+		cpuEnv      bool
+		share, cpus int
+	}{"exclusive": {true, 8, 8}, "off": {false, 2, 8}} {
+		q := *p
+		q.CPUEnv, q.Env = c.cpuEnv, nil
+		env := builtin()
+		layerEnv(env, &q, Options{}, c.share, c.cpus)
+		for _, k := range cpuenv.Vars {
+			if v, ok := env[k]; ok {
+				t.Errorf("%s: %s = %q", name, k, v)
+			}
 		}
 	}
 }

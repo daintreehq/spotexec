@@ -539,13 +539,18 @@ type Project struct {
 	QueueTimeout Duration          `toml:"queue_timeout"`
 	EnvAllow     []string          `toml:"env_allow"`
 	Env          map[string]string `toml:"env"`
-	Pool         []string          `toml:"pool"`
-	Sync         Sync              `toml:"sync"`
-	Deps         Deps              `toml:"deps"`
-	Setup        Setup             `toml:"setup"`
-	Container    Container         `toml:"container"`
-	Tasks        map[string]*Task  `toml:"tasks"`
-	Hook         Hook              `toml:"hook"`
+	// CPUEnv sets the worker-count variables of internal/cpuenv
+	// (OMP_NUM_THREADS, so nproc, GOMAXPROCS, VITEST_MAX_WORKERS, ...) to
+	// SPOTEXEC_CPUS for a job sharing its machine, unless env_allow or env
+	// set them.
+	CPUEnv    bool             `toml:"cpu_env"`
+	Pool      []string         `toml:"pool"`
+	Sync      Sync             `toml:"sync"`
+	Deps      Deps             `toml:"deps"`
+	Setup     Setup            `toml:"setup"`
+	Container Container        `toml:"container"`
+	Tasks     map[string]*Task `toml:"tasks"`
+	Hook      Hook             `toml:"hook"`
 	// Runners defined (or extended) by the project; merged over the global
 	// runners by Config.MergeProjectRunners.
 	Runners map[string]toml.Primitive `toml:"runners"`

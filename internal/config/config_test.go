@@ -970,6 +970,26 @@ func TestContainerCPUPinning(t *testing.T) {
 	}
 }
 
+func TestCPUEnv(t *testing.T) {
+	for body, ok := range map[string]bool{
+		"cpu_env = true\n":    true, // no container needed
+		"cpu_env = false\n":   true,
+		"":                    true,
+		"cpu_env = \"yes\"\n": false,
+		"[container]\nimage = \"node:22\"\ncpu_env = true\n": false, // top-level only
+	} {
+		pp := filepath.Join(t.TempDir(), ".spotexec.toml")
+		os.WriteFile(pp, []byte(body), 0o644)
+		p, err := LoadProject(pp)
+		if (err == nil) != ok {
+			t.Errorf("%q: err = %v, want ok=%v", body, err, ok)
+		}
+		if err == nil && p.CPUEnv != strings.Contains(body, "cpu_env = true") {
+			t.Errorf("%q: CPUEnv = %v", body, p.CPUEnv)
+		}
+	}
+}
+
 func TestWritebackLimits(t *testing.T) {
 	load := func(body string) (*Project, error) {
 		pp := filepath.Join(t.TempDir(), ".spotexec.toml")

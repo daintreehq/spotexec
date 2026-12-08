@@ -362,6 +362,10 @@ type Deps struct {
 	Setup     string            `json:"setup"`
 	Env       map[string]string `json:"env"`
 	TimeoutMS int64             `json:"timeout_ms"`
+	// CPUEnv is the project's cpu_env: the install gets the worker-count
+	// variables of internal/cpuenv from its CPU share, as commands do.
+	// Like SPOTEXEC_CPUS, they aren't part of the cache key.
+	CPUEnv bool `json:"cpu_env,omitempty"`
 	// Shared cache (optional): URLs (https presigned, or file:// in the
 	// simulator) for this dependency key, computed by the client. The helper
 	// only uses them if its own key matches CacheKey.

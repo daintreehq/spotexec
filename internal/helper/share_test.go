@@ -211,6 +211,39 @@ func TestDepsInstallGetsCPUShare(t *testing.T) {
 	}
 }
 
+// cpu_env gives the install the worker-count variables from its share, as
+// commands get them, with [env] winning; the cache key doesn't change.
+func TestDepsInstallGetsCPUEnv(t *testing.T) {
+	n := runtime.NumCPU()
+	if n < 2 {
+		t.Skip("one CPU: no job shares it")
+	}
+	share := strconv.Itoa(max(1, n/2))
+	for _, c := range []struct {
+		name   string
+		slots  int
+		cpuEnv bool
+		env    map[string]string
+		want   string // OMP_NUM_THREADS GOMAXPROCS VITEST_MAX_WORKERS
+	}{
+		{"shared", 2, true, nil, share + " " + share + " " + share},
+		{"[env] wins", 2, true, map[string]string{"GOMAXPROCS": "7"}, share + " 7 " + share},
+		{"off", 2, false, nil, "- - -"},
+		{"one slot", 1, true, nil, "- - -"},
+	} {
+		s, _ := depsSession(t)
+		s.maxSlots = c.slots
+		d := protocol.Deps{Lockfiles: []string{"deps.lock"}, CacheDirs: []string{"vendor"}, Env: c.env, CPUEnv: c.cpuEnv,
+			Install: `mkdir -p vendor && echo "${OMP_NUM_THREADS:--} ${GOMAXPROCS:--} ${VITEST_MAX_WORKERS:--}" > vendor/cpus`}
+		if err := s.deps(d); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := os.ReadFile(filepath.Join(s.workspace, "vendor", "cpus")); err != nil || strings.TrimSpace(string(b)) != c.want {
+			t.Errorf("%s: %q, %v; want %s", c.name, b, err, c.want)
+		}
+	}
+}
+
 func shareSession(t *testing.T) (*Session, *syncBuf) {
 	t.Helper()
 	out := &syncBuf{}
