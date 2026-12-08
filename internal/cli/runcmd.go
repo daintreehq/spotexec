@@ -495,8 +495,10 @@ func signals() (context.Context, <-chan struct{}, func()) {
 // runSpec is one command to execute.
 type runSpec struct {
 	label      string
+	task       string // the task this runs, if any
 	command    string
 	display    string
+	args       []string // as typed: a task's arguments, or the command and its arguments
 	timeout    time.Duration
 	sync       string
 	exclusive  bool
@@ -615,8 +617,9 @@ func (f *runFlags) execute(l *loaded, s runSpec) (code int) {
 		fmt.Fprintln(os.Stderr, "spotexec:", err)
 		return client.ExitInfra
 	}
-	rec = newRecorder(l.ws, "")
-	part, rep := rec.part(rep, "", s.display)
+	rec = newRecorder(l.ws, s.task, s.args)
+	rec.commands([]string{s.label}, []string{s.command})
+	part, rep := rec.part(rep, "", s.display, s.command)
 	var res client.Result
 	local, localStart := false, time.Time{}
 	interrupted := false // by the user: not a command that exited 130
@@ -1042,7 +1045,7 @@ func (pt taskPart) spec(l *loaded) runSpec {
 	}
 	cmd := buildTaskLine(l, run, pt.args)
 	t := pt.t
-	return runSpec{label: pt.label, command: cmd, display: pt.label + ": " + cmd, timeout: t.Timeout.Duration, sync: t.Sync, exclusive: t.Exclusive, pool: t.Pool, priority: t.Priority, env: env, noSetup: pt.noSetup}
+	return runSpec{label: pt.label, task: pt.name, command: cmd, display: pt.label + ": " + cmd, args: pt.args, timeout: t.Timeout.Duration, sync: t.Sync, exclusive: t.Exclusive, pool: t.Pool, priority: t.Priority, env: env, noSetup: pt.noSetup}
 }
 
 // runTask executes a named task (possibly a parallel or sharded fan-out).
@@ -1089,7 +1092,12 @@ func (f *runFlags) runTask(l *loaded, name string, args []string) int {
 	}
 	// Each part's warnings and launches go in its part of the record; rep
 	// records the task's own.
-	rec := newRecorder(l.ws, name)
+	rec := newRecorder(l.ws, name, args)
+	labels, lines := make([]string, len(parts)), make([]string, len(parts))
+	for i, pt := range parts {
+		labels[i], lines[i] = pt.label, pt.spec(l).command
+	}
+	rec.commands(labels, lines)
 	rep := rec.reporter(base)
 	exit := client.ExitInfra
 	defer func() {
@@ -1144,7 +1152,8 @@ func (f *runFlags) runTask(l *loaded, name string, args []string) int {
 		wg.Add(1)
 		go func(i int, part taskPart) {
 			defer wg.Done()
-			rp, prep := rec.part(base, part.label, part.spec(l).display)
+			spec := part.spec(l)
+			rp, prep := rec.part(base, part.label, spec.display, spec.command)
 			sr := &taskReporter{Reporter: prep, task: part.name, shard: part.shard, shards: part.shards, mu: &mu}
 			prefix := fmt.Sprintf("[%s] ", part.label)
 			var grp *ui.Group
@@ -1155,7 +1164,7 @@ func (f *runFlags) runTask(l *loaded, name string, args []string) int {
 			} else {
 				stdout, stderr = ui.NewPrefixWriter(os.Stdout, prefix, &mu), ui.NewPrefixWriter(os.Stderr, prefix, &mu)
 			}
-			o := f.options(l, part.spec(l), sr, intrs[i], stdout, stderr)
+			o := f.options(l, spec, sr, intrs[i], stdout, stderr)
 			o.Scan = scan
 			// Parts race to sync: which one saves the last-run record is
 			// decided below, once they are all done.

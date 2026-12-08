@@ -161,7 +161,7 @@ func shorthand(f *runFlags, rest []string, dashed bool) int {
 		}
 	}
 	cmd := buildCommand(l.ws, rest)
-	return f.execute(l, runSpec{command: cmd, display: displayOf(rest), taskLike: taskLikeWord(rest, dashed)})
+	return f.execute(l, runSpec{command: cmd, display: displayOf(rest), args: rest, taskLike: taskLikeWord(rest, dashed)})
 }
 
 func displayOf(args []string) string {
@@ -212,7 +212,7 @@ func cmdRun() *cobra.Command {
 			if err != nil {
 				return infraExit(err)
 			}
-			return exitWith(f.execute(l, runSpec{command: buildCommand(l.ws, args), display: displayOf(args)}))
+			return exitWith(f.execute(l, runSpec{command: buildCommand(l.ws, args), display: displayOf(args), args: args}))
 		},
 	}
 	c.Flags().SetInterspersed(false)
@@ -252,7 +252,7 @@ func cmdExec() *cobra.Command {
 			if err != nil {
 				return infraExit(err)
 			}
-			return exitWith(f.executeLast(l, runSpec{command: buildCommand(l.ws, args), display: displayOf(args), sync: "none"}))
+			return exitWith(f.executeLast(l, runSpec{command: buildCommand(l.ws, args), display: displayOf(args), args: args, sync: "none"}))
 		},
 	}
 	c.Flags().SetInterspersed(false)
