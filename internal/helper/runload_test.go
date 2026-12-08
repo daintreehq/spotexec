@@ -119,14 +119,19 @@ func fakeProc(t *testing.T) *atomic.Int64 {
 func TestWatchLoad(t *testing.T) {
 	reads := fakeProc(t)
 	loadSampleEvery = 20 * time.Millisecond
-	stop := watchLoad(8, 2)
+	stop, stopped := watchLoad(8, 2), false
+	t.Cleanup(func() {
+		if !stopped { // a failed test still ends the sampler before the fakes go
+			stop()
+		}
+	})
 	for deadline := time.Now().Add(10 * time.Second); reads.Load() < 2; time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the sampler never ticked")
 		}
 	}
 	before := reads.Load()
-	r := stop()
+	r, stopped := stop(), true
 	n := reads.Load()
 	if n <= before {
 		t.Fatal("no sample at the stop")

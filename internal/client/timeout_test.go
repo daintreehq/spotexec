@@ -28,6 +28,7 @@ func TestTimeoutWarning(t *testing.T) {
 	}{
 		{"contended", busy, "command exceeded 15m0s and was terminated (raise with --timeout); the VM averaged load 28.1 on 8 vCPUs (3.5×) while it ran, with tasks waiting for a CPU 64% of the time, so it likely ran far slower than usual", true},
 		{"loaded by the disk", disk, "command exceeded 15m0s and was terminated (raise with --timeout); the VM averaged load 28.1 on 8 vCPUs (3.5×) while it ran", false},
+		{"no PSI", &protocol.RunResources{VCPUs: 8, LoadAvgMean: 28.1, SampledMS: 900_000, Samples: 181}, "command exceeded 15m0s and was terminated (raise with --timeout); the VM averaged load 28.1 on 8 vCPUs (3.5×) while it ran", false},
 		{"quiet VM", quiet, "command exceeded 15m0s and was terminated (raise with --timeout)", false},
 		{"unmeasured", nil, "command exceeded 15m0s and was terminated (raise with --timeout)", false},
 	} {

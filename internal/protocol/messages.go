@@ -526,8 +526,9 @@ type RunResources struct {
 // was at least OversubscribedLoad times its CPUs over at least
 // ContentionMinWindow. Load counts tasks waiting on the disk too, so a
 // command counts as contended (likely slowed by waiting for a CPU) only
-// when CPU PSI, measured over at least that window too, shows some task
-// waiting for a CPU at least ContentionMinCPUPSI percent of the time.
+// when CPU PSI, measured over at least that long and at least half the
+// window, shows some task waiting for a CPU at least ContentionMinCPUPSI
+// percent of the time.
 const (
 	OversubscribedLoad  = 1.5
 	ContentionMinCPUPSI = 10.0
@@ -556,7 +557,8 @@ func (r *RunResources) Oversubscribed() bool {
 // parallelism that loaded it.
 func (r *RunResources) Contended() bool {
 	return r.Oversubscribed() && r.CPUPSISomeMean != nil && *r.CPUPSISomeMean >= ContentionMinCPUPSI &&
-		time.Duration(r.CPUPSISampledMS)*time.Millisecond >= ContentionMinWindow
+		time.Duration(r.CPUPSISampledMS)*time.Millisecond >= ContentionMinWindow &&
+		2*r.CPUPSISampledMS >= r.SampledMS // over most of the window, not a moment of it
 }
 
 // LoadNote describes the VM's mean load, as "load 28.1 on 8 vCPUs
