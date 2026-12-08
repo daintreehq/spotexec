@@ -112,7 +112,7 @@ capacity:
 				return err
 			}
 		}
-		n, got, err := s.reserveCapacity(a, own, only, holder)
+		n, got, cpu, err := s.reserveCapacity(a, own, only, holder)
 		if err != nil {
 			return err
 		}
@@ -127,9 +127,12 @@ capacity:
 			continue
 		}
 		if !a.Wait {
-			return s.c.Send(protocol.TypeBusy, protocol.Busy{Holders: readHolders(s.layout)})
+			return s.c.Send(protocol.TypeBusy, protocol.Busy{Holders: readHolders(s.layout), CPU: cpu})
 		}
 		if a.QueueMS > 0 && time.Now().After(deadline) {
+			if cpu != nil {
+				return perr(protocol.CodeQueueTimeout, "the runner's CPUs stayed over max_cpu_pressure (%s) for %s", cpu, time.Duration(a.QueueMS)*time.Millisecond)
+			}
 			return perr(protocol.CodeQueueTimeout, "no free slot within %s", time.Duration(a.QueueMS)*time.Millisecond)
 		}
 		if draining(s.layout.Root) {
@@ -148,7 +151,7 @@ capacity:
 		}
 		if time.Since(lastNotice) > 2*time.Second {
 			lastNotice = time.Now()
-			if err := s.c.Send(protocol.TypeWaiting, protocol.Waiting{Holders: readHolders(s.layout)}); err != nil {
+			if err := s.c.Send(protocol.TypeWaiting, protocol.Waiting{Holders: readHolders(s.layout), CPU: cpu}); err != nil {
 				return err
 			}
 		}
@@ -442,16 +445,16 @@ func (s *Session) waitForSlot(a protocol.Acquire, w *slotWaiter, h protocol.Hold
 // them (overflow) did. Tokens bound capacity, not workspace numbers, so it
 // is still reached, under n. Only a slot above both counts that holds no
 // run's files (never used, or pruned) is gone.
-func (s *Session) reserveCapacity(a protocol.Acquire, own int, only bool, holder protocol.Holder) (n int, got bool, err error) {
+func (s *Session) reserveCapacity(a protocol.Acquire, own int, only bool, holder protocol.Holder) (n int, got bool, cpu *protocol.CPULoad, err error) {
 	mu, ok, err := lockSlots(s.layout)
 	if err != nil || !ok {
-		return 0, false, err
+		return 0, false, nil, err
 	}
 	defer mu.Unlock()
 	n = agreedSlots(s.layout, own)
 	admit := protocol.AdmitLimit(n)
 	if only && a.PreferSlot > max(n, own) && loadSlotState(s.layout.Slot(a.RepoID, a.PreferSlot)).LastUsed == 0 {
-		return 0, false, perr(protocol.CodeBadRequest, "workspace slot %d no longer exists: this runner now has %d slots (max_slots)", a.PreferSlot, n)
+		return 0, false, nil, perr(protocol.CodeBadRequest, "workspace slot %d no longer exists: this runner now has %d slots (max_slots)", a.PreferSlot, n)
 	}
 	how := syscall.LOCK_SH
 	if a.Exclusive {
@@ -459,7 +462,7 @@ func (s *Session) reserveCapacity(a protocol.Acquire, own int, only bool, holder
 	}
 	gate, gotGate, err := tryFlock(s.layout.Gate(), how)
 	if err != nil || !gotGate {
-		return n, false, err
+		return n, false, nil, err
 	}
 	if a.Exclusive {
 		got = s.tryAll(n)
@@ -484,6 +487,12 @@ func (s *Session) reserveCapacity(a protocol.Acquire, own int, only bool, holder
 			if len(hs) >= n && (!a.Overflow || running(hs) >= n) {
 				continue
 			}
+			// Room, but CPUs over the job's limit: no new job beside the
+			// ones held (#353), overflow included.
+			if c, over := admitCPU(a, hs); over {
+				cpu = c
+				break
+			}
 			top := n
 			if a.Overflow {
 				top = admit
@@ -492,7 +501,7 @@ func (s *Session) reserveCapacity(a protocol.Acquire, own int, only bool, holder
 				l, ok, err := tryLock(s.layout.TokenLock(i))
 				if err != nil {
 					gate.Unlock()
-					return n, false, err
+					return n, false, nil, err
 				}
 				if ok {
 					s.own(func() { s.tokens, s.tokenIdx = []*flock{l}, i })
@@ -509,17 +518,17 @@ func (s *Session) reserveCapacity(a protocol.Acquire, own int, only bool, holder
 	}
 	if !got {
 		gate.Unlock()
-		return n, false, nil
+		return n, false, cpu, nil
 	}
 	s.own(func() { s.gate = gate })
 	// Recorded before the mutex goes, so the next run agrees. (A write
 	// failure leaves the capacity to acquire's rollback.)
 	if readSlotCount(s.layout) != n {
 		if err := writeSlotCount(s.layout, n); err != nil {
-			return n, false, err
+			return n, false, nil, err
 		}
 	}
-	return n, true, nil
+	return n, true, nil, nil
 }
 
 // takeOnlySlot runs with capacity (token and gate) just taken. For a run

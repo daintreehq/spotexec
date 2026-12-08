@@ -159,6 +159,10 @@ type Runner struct {
 
 	// Common
 	MaxSlots        int      `toml:"max_slots"`
+	// MaxCPUPressure: the 1-minute load per vCPU at or above which a
+	// machine running jobs takes no new one, nor starts another command;
+	// unset: DefaultMaxCPUPressure, 0: off (#353). See CPUPressureLimit.
+	MaxCPUPressure *float64 `toml:"max_cpu_pressure"`
 	Priority        int      `toml:"priority"`
 	WorkRoot        string   `toml:"work_root"`
 	RemotePathSetup string   `toml:"remote_path_setup"`
@@ -297,6 +301,21 @@ func (r *Runner) WorkVolume() int {
 		return DefaultWorkVolumeGB
 	}
 	return 0
+}
+
+// DefaultMaxCPUPressure is max_cpu_pressure when unset: a machine whose
+// 1-minute load reaches 1.5× its vCPUs takes no new job beside the ones
+// it runs.
+const DefaultMaxCPUPressure = 1.5
+
+// CPUPressureLimit is the load per vCPU (load1 ÷ vCPUs) at or above which
+// a machine running jobs takes no new one and starts no further command:
+// max_cpu_pressure, DefaultMaxCPUPressure when unset, 0 when off.
+func (r *Runner) CPUPressureLimit() float64 {
+	if r.MaxCPUPressure == nil {
+		return DefaultMaxCPUPressure
+	}
+	return *r.MaxCPUPressure
 }
 
 // EarlyDrain reports whether surplus VMs end early (scheduling.early_drain,
@@ -844,6 +863,9 @@ func (r *Runner) validate() error {
 	if r.MaxSlots < 0 || r.MaxSlots > protocol.MaxSlots {
 		return fmt.Errorf("max_slots must be between 1 and %d (got %d)", protocol.MaxSlots, r.MaxSlots)
 	}
+	if p := r.MaxCPUPressure; p != nil && (*p < 0 || math.IsNaN(*p) || math.IsInf(*p, 0)) {
+		return fmt.Errorf("max_cpu_pressure must be a non-negative number, the load per vCPU (0 turns it off; got %g)", *p)
+	}
 	for name, d := range map[string]Duration{"idle_timeout": r.IdleTimeout, "max_lifetime": r.MaxLifetime, "boot_timeout": r.BootTimeout, "boot_delay": r.BootDelay} {
 		if d.Duration < 0 {
 			return fmt.Errorf("%s must not be negative", name)
@@ -1387,6 +1409,10 @@ func (c *Config) MergeProjectRunners() error {
 		if w := g.WorkVolumeGB; w != nil {
 			v := *w // as above
 			base.WorkVolumeGB = &v
+		}
+		if c := g.MaxCPUPressure; c != nil {
+			v := *c // as above
+			base.MaxCPUPressure = &v
 		}
 		// The project's way of choosing types replaces the inherited one: new
 		// instance_types alone drop inherited requirements, and requirements

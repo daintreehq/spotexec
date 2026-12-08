@@ -74,7 +74,7 @@ func readCapacity(l Layout) ([]protocol.Holder, int) {
 // GetStatus inspects the work root without taking any locks.
 func GetStatus(root string) Status {
 	l := Layout{Root: root}
-	st := Status{Version: Version, OS: runtime.GOOS, Arch: runtime.GOARCH, CPUs: runtime.NumCPU(), IdleS: -1}
+	st := Status{Version: Version, OS: runtime.GOOS, Arch: runtime.GOARCH, CPUs: hostCPUs(), IdleS: -1}
 	st.Hostname, _ = os.Hostname()
 	st.Draining = draining(root)
 	st.Holders, st.SlotCount = readCapacity(l)
@@ -114,11 +114,7 @@ func GetStatus(root string) Status {
 		}
 		cancel()
 	}
-	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
-		if f := strings.Fields(string(b)); len(f) > 0 {
-			st.Load1, _ = strconv.ParseFloat(f[0], 64)
-		}
-	}
+	st.Load1, _ = loadAvg()
 	if f, err := os.Open("/proc/meminfo"); err == nil {
 		sc := bufio.NewScanner(f)
 		for sc.Scan() {

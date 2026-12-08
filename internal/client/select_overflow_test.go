@@ -15,23 +15,33 @@ import (
 // whether the request asked for overflow; every request is recorded.
 func overflowHelpers(t *testing.T, answer func(host string, overflow bool) (*Lease, []protocol.Holder)) map[string][]bool {
 	t.Helper()
+	return busyHelpers(t, func(host string, overflow bool) (*Lease, protocol.Busy) {
+		l, hs := answer(host, overflow)
+		return l, protocol.Busy{Holders: hs}
+	})
+}
+
+// busyHelpers is overflowHelpers whose busy answers are whole Busy
+// replies (a CPU hold among them).
+func busyHelpers(t *testing.T, answer func(host string, overflow bool) (*Lease, protocol.Busy)) map[string][]bool {
+	t.Helper()
 	var mu sync.Mutex
 	asked := map[string][]bool{}
 	old := tryAcquireFn
-	tryAcquireFn = func(_ context.Context, req AcquireRequest, r *config.Runner, _ provider.Provider, tg provider.Target, _ bool) (*Lease, []protocol.Holder, error) {
+	tryAcquireFn = func(_ context.Context, req AcquireRequest, r *config.Runner, _ provider.Provider, tg provider.Target, _ bool) (*Lease, protocol.Busy, error) {
 		if req.onSend != nil {
 			if err := req.onSend(); err != nil {
-				return nil, nil, err
+				return nil, protocol.Busy{}, err
 			}
 		}
 		mu.Lock()
 		asked[tg.Host] = append(asked[tg.Host], req.Base.Overflow)
 		mu.Unlock()
-		l, hs := answer(tg.Host, req.Base.Overflow)
+		l, b := answer(tg.Host, req.Base.Overflow)
 		if l != nil {
 			l.Runner = r
 		}
-		return l, hs, nil
+		return l, b, nil
 	}
 	t.Cleanup(func() { tryAcquireFn = old })
 	return asked
