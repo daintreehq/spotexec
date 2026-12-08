@@ -41,7 +41,7 @@ if spotexec supported >/dev/null; then sx pnpm test; else pnpm test; fi
 
 ## Worker counts
 
-A command on a shared VM sees every CPU through `nproc` and Node's `os.availableParallelism()`, while its share is `$SPOTEXEC_CPUS`. An agent running tests through `sx` should pass the share on (`vitest run --maxWorkers=$SPOTEXEC_CPUS`, `jest --maxWorkers=$SPOTEXEC_CPUS`, `go test -p $SPOTEXEC_CPUS`), or the project can set `cpu_env = true` so `nproc`, Go, Cargo, pytest-xdist and Vitest default to the share without changes to each command (see [tuning](tuning.md#size-worker-pools-with-spotexec_cpus)). `sx --exclusive` gives one run the whole VM.
+A command on a shared VM sees every CPU through `nproc` and Node's `os.availableParallelism()`, while its share is `$SPOTEXEC_CPUS`. An agent running tests through `sx` should pass the share on (`vitest run --maxWorkers=$SPOTEXEC_CPUS`, `jest --maxWorkers=$SPOTEXEC_CPUS`, `go test -p $SPOTEXEC_CPUS`), or the project can set `cpu_env = true` so GNU `nproc`, Go, Cargo, pytest-xdist and Vitest 4 default to the share without changes to each command (see [tuning](tuning.md#size-worker-pools-with-spotexec_cpus)). `sx --exclusive` gives one run the whole VM.
 
 ## Same machine, next command
 

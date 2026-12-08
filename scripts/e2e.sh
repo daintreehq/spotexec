@@ -115,6 +115,29 @@ check_dotenv "scaffolded project keeps local and committed .env files off the ru
 rm -f .env .env.local
 cd "$REPO"
 
+# cpu_env: a shared job's worker-count variables, and so GNU nproc, follow
+# its share; an --exclusive job gets none and sees every CPU. On a runner
+# with fewer CPUs than slots, no job's share is below its CPUs, so none
+# gets them.
+echo "== cpu_env"
+mkdir "$WORK/cpuenv"
+cd "$WORK/cpuenv"
+git init -q && git config user.email t@t && git config user.name t && git config core.excludesFile /dev/null
+printf 'version = 1\ncpu_env = true\n[setup]\nrun = "echo ${GOMAXPROCS:-unset} > .setup-cpus"\n' > .spotexec.toml
+git add -A && git commit -qm init
+CPU_PROBE='echo "probe $SPOTEXEC_CPUS ${OMP_NUM_THREADS:-unset} ${VITEST_MAX_WORKERS:-unset} $(nproc) $(env -u OMP_NUM_THREADS nproc) $(cat .setup-cpus)"'
+"$SX" -q "$CPU_PROBE" >"$WORK/cpu.out" 2>"$WORK/cpu.err" || true
+"$SX" -q --exclusive "$CPU_PROBE" >"$WORK/cpux.out" 2>"$WORK/cpux.err" || true
+read -r _ share omp vitest np all setup < <(grep '^probe ' "$WORK/cpu.out") || true
+if [ "${share:-0}" -lt "${all:-0}" ]; then
+  check "cpu_env: a shared job's variables and nproc follow its share" "[ '$omp' = '$share' ] && [ '$vitest' = '$share' ] && [ '$np' = '$share' ] && [ '$setup' = '$share' ]"
+else
+  check "cpu_env: a job with every CPU gets no variables" "[ '$omp' = unset ] && [ '$vitest' = unset ] && [ '$setup' = unset ]"
+fi
+read -r _ share omp vitest np all setup < <(grep '^probe ' "$WORK/cpux.out") || true
+check "cpu_env: an --exclusive job gets none and sees every CPU" "[ -n '$all' ] && [ '$share' = '$all' ] && [ '$omp' = unset ] && [ '$vitest' = unset ] && [ '$np' = '$all' ] && [ '$setup' = unset ]"
+cd "$REPO"
+
 echo "== non-POSIX login shells (fish, tcsh)"
 for u in fishy cshy; do
   sh=$(docker exec "$NAME" getent passwd $u | cut -d: -f7)

@@ -76,14 +76,13 @@ When wiring `$SPOTEXEC_CPUS` into every tool is easy to miss, set `cpu_env = tru
 
 | Variable | What reads it |
 | --- | --- |
-| `OMP_NUM_THREADS` | GNU `nproc` (which prints it, so `make -j$(nproc)` follows), OpenMP and OpenBLAS; BusyBox's `nproc`, as on Alpine, ignores it |
+| `OMP_NUM_THREADS` | GNU `nproc`, which prints it (so `make -j$(nproc)` follows), and OpenMP; OpenBLAS too, unless `OPENBLAS_NUM_THREADS` is set. BusyBox's `nproc`, as on Alpine, ignores it |
 | `GOMAXPROCS` | Go programs, including `go test` binaries |
 | `CARGO_BUILD_JOBS` | Cargo's parallel `rustc` jobs |
 | `PYTEST_XDIST_AUTO_NUM_WORKERS` | pytest-xdist's `-n auto` |
 | `VITEST_MAX_WORKERS` | Vitest 4 |
-| `VITEST_MAX_THREADS`, `VITEST_MAX_FORKS` | Vitest 1-3, each with its `VITEST_MIN_*` set to 1, since Vitest 1 and 2 refuse a maximum below their default minimum |
 
-On an 8-vCPU VM with `max_slots = 4`:
+On an 8-vCPU VM with `max_slots = 4`, with GNU `nproc`:
 
 ```console
 $ sx -- 'echo cpus=$SPOTEXEC_CPUS nproc=$(nproc)'
@@ -92,7 +91,9 @@ $ sx --exclusive -- 'echo cpus=$SPOTEXEC_CPUS nproc=$(nproc)'
 cpus=8 nproc=8
 ```
 
-A variable that `[env]` or `env_allow` sets keeps that value (for a Vitest pair, setting either half keeps both), so a project can still choose its own count; with a local fallback, so does one set in your shell. A runner's own login environment is overridden, since spotexec can't see it. An `--exclusive` run, a runner with one slot, and a single part of a local fallback get none of them, so their tools see every CPU. These are defaults for tools, not a limit: a job alone on a shared VM still sizes its pools to its share, and borrows idle CPUs only through what else it runs, so use `--exclusive` for a run that should spread across the whole VM. Vitest reads its variables over its config file and its flags, so with `cpu_env` a project's `maxWorkers: 6` (or `--maxWorkers`, `minWorkers`) gives way to the share unless `[env]` sets the variable. Some tools read no variable, so Jest (`--maxWorkers`), Playwright (`--workers`) and anything else sized from Node's `os.availableParallelism()` still need `$SPOTEXEC_CPUS` passed by hand. `MAKEFLAGS` and `CMAKE_BUILD_PARALLEL_LEVEL` aren't set, because they would turn on parallel builds that run serially by default.
+A variable that `[env]` sets, or `env_allow` forwards, keeps that value, so a project can still choose its own count; on a local fallback, so does one set in your shell, and a command can set one itself (`sx -- 'VITEST_MAX_WORKERS=1 vitest run'`). The values follow the computed share even when `[env]` overrides `SPOTEXEC_CPUS`. A value from a runner's login environment or a container image is replaced, since spotexec can't see it. An `--exclusive` run, a runner with one slot, and a single part of a local fallback get none of them, so their tools see every CPU. These are defaults for tools, not a limit or a pin: CPU affinity doesn't change, so Node's `os.availableParallelism()` still counts every CPU, and a job alone on a shared VM still sizes its pools to its share, borrowing idle CPUs only through what else it runs; use `--exclusive` for a run that should spread across the whole VM.
+
+Vitest reads `VITEST_MAX_WORKERS` over its config file and its flags. A project's `maxWorkers: 6` becomes the share, which is the point, but so do `fileParallelism: false` and `--no-file-parallelism`, which Vitest implements as one worker: a suite whose files must run one at a time sets `VITEST_MAX_WORKERS = "1"` in `[env]`, or on the command that needs it. Vitest 1-3 read other variables (`VITEST_MAX_THREADS`, `VITEST_MAX_FORKS`), which `cpu_env` leaves alone because Vitest 1 and 2 reject a maximum below their default minimum; pass `--maxWorkers=$SPOTEXEC_CPUS` to them. Jest (`--maxWorkers`), Playwright (`--workers`) and anything else sized from `os.availableParallelism()` read no variable, so they need `$SPOTEXEC_CPUS` passed by hand too. `MAKEFLAGS` and `CMAKE_BUILD_PARALLEL_LEVEL` aren't set, because they would turn on parallel builds that run serially by default.
 
 ### Run the whole suite on one warm VM, not sharded like CI
 

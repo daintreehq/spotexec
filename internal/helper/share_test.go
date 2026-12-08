@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/daintreehq/spotexec/internal/cpuenv"
 	"github.com/daintreehq/spotexec/internal/protocol"
 )
 
@@ -219,6 +220,10 @@ func TestDepsInstallGetsCPUEnv(t *testing.T) {
 		t.Skip("one CPU: no job shares it")
 	}
 	share := strconv.Itoa(max(1, n/2))
+	for _, k := range cpuenv.Vars {
+		t.Setenv(k, "") // restores the helper's own value afterwards
+		os.Unsetenv(k)
+	}
 	for _, c := range []struct {
 		name   string
 		slots  int

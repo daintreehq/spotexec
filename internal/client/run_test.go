@@ -693,8 +693,6 @@ func TestLayerEnvCPUEnv(t *testing.T) {
 	for _, k := range cpuenv.Vars {
 		want := "2"
 		switch k {
-		case "VITEST_MIN_THREADS", "VITEST_MIN_FORKS":
-			want = "1"
 		case "GOMAXPROCS":
 			want = "6"
 		case "CARGO_BUILD_JOBS":
