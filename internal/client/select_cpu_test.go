@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -168,5 +169,21 @@ func TestCPUHintHidesVMOnlyFromHeldJobs(t *testing.T) {
 	p.observeBusy(ctx, "i-0", OutAcquired, time.Time{}, nil)
 	if c, r := visible(nil); c != 1 || r != 1 {
 		t.Fatalf("a VM that took a job since its CPU hold: candidates %d, ranked %d, want it offered", c, r)
+	}
+}
+
+// A job that times out in the queue while a VM with room held it back for
+// CPU says so: "no free slot" would send whoever reads it looking for busy
+// slots that aren't there.
+func TestQueueTimeoutNamesCPUHold(t *testing.T) {
+	pool, _ := fakeFleetsOf(t, map[string][]string{"healthy": {"b1"}}, 1)
+	cpuHelpers(t, func(string, protocol.Acquire) (*Lease, protocol.Busy) {
+		return nil, protocol.Busy{Holders: preparingVM, CPU: hotCPU}
+	})
+	_, err := Acquire(context.Background(), AcquireRequest{Pool: pool, QueueTimeout: 3 * time.Second, Rep: nopRep{}})
+	WaitLaunches(5 * time.Second)
+	if err == nil || !strings.Contains(err.Error(), protocol.CodeQueueTimeout) ||
+		!strings.Contains(err.Error(), "max_cpu_pressure") || !strings.Contains(err.Error(), "i-b1 load 30.4 on 8 vCPUs") {
+		t.Fatalf("err = %v, want a queue timeout naming the CPU hold", err)
 	}
 }

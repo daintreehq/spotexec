@@ -151,11 +151,17 @@ func Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
 	defer cancelQueue()
 	// stop says why Acquire must stop now: the caller gave up, or the queue
 	// deadline passed (read off the clock too, ahead of actx's timer).
+	var lastCPU cpuHolds // the latest round's CPU holds, for the timeout's message
 	stop := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if actx.Err() != nil || !time.Now().Before(deadline) {
+			if len(lastCPU) > 0 {
+				// A VM had room but held the job back: "no free slot"
+				// would send the reader after busy slots.
+				return fmt.Errorf("%s: no free slot within %s; held back by max_cpu_pressure where there was room (%s)", protocol.CodeQueueTimeout, queue, strings.Join(lastCPU, ", "))
+			}
 			return fmt.Errorf("%s: no free slot within %s", protocol.CodeQueueTimeout, queue)
 		}
 		return nil
@@ -467,6 +473,11 @@ func Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
 					reachable++
 				}
 			}
+		}
+		if len(cpuHeld) > 0 {
+			// Kept through later rounds: a VM that held the job back is
+			// hidden from it for a while (its busy hint), not probed.
+			lastCPU = cpuHeld
 		}
 		// An exclusive job at the head of the queue that found no whole VM
 		// holds one back from new shared jobs, so it empties (launches for
