@@ -117,8 +117,10 @@ func TestAcquireCarriesCPULimit(t *testing.T) {
 }
 
 // Slots predicted to free on a VM held back for CPU don't hold a launch
-// back: a freed slot there takes no job while the load stays up. A caller
-// whose own max_cpu_pressure the load doesn't reach still waits for them.
+// back: a freed slot there takes no job while the load stays up. The
+// release that empties it does (the VM then takes a job whatever its
+// load). A caller whose own max_cpu_pressure the load doesn't reach still
+// waits for every release.
 func TestCPUHeldVMHoldsNoLaunch(t *testing.T) {
 	now := time.Now()
 	ctx := context.Background()
@@ -127,7 +129,7 @@ func TestCPUHeldVMHoldsNoLaunch(t *testing.T) {
 		waited time.Duration
 		ends   []time.Time
 	}{
-		{"predicted releases", time.Second, []time.Time{now.Add(10 * time.Second), now.Add(20 * time.Second)}},
+		{"a release that leaves a job", time.Second, []time.Time{now.Add(10 * time.Second), now.Add(leadDefault + time.Minute)}},
 		{"brief wait", 8 * time.Second, []time.Time{{}, {}}},
 	} {
 		p := fullFleet(t, 1, c.waited, c.ends...)
@@ -139,9 +141,15 @@ func TestCPUHeldVMHoldsNoLaunch(t *testing.T) {
 			t.Fatalf("%s: %+v %v, want a launch", c.name, d, err)
 		}
 	}
-	// A VM that is full as well as hot renews the sample: its releases
-	// still hold nothing back.
+	// Every job there ends within the lead: the last release empties it.
 	p := fullFleet(t, 1, time.Second, now.Add(10*time.Second), now.Add(20*time.Second))
+	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotCPU)
+	if d, _ := p.Plan(ctx, 0); !d.Held || d.FreeIn <= 10*time.Second || d.FreeIn > 20*time.Second {
+		t.Fatalf("the VM empties in 20s: %+v, want held until it does", d)
+	}
+	// A VM that is full as well as hot renews the sample: a release that
+	// leaves a job there still holds nothing back.
+	p = fullFleet(t, 1, time.Second, now.Add(10*time.Second), now.Add(leadDefault+time.Minute))
 	full := *hotCPU
 	full.Full = true
 	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, &full)
@@ -149,13 +157,13 @@ func TestCPUHeldVMHoldsNoLaunch(t *testing.T) {
 		t.Fatalf("full and hot: %+v, want a launch", d)
 	}
 	// A sample no probe has renewed for cpuHeldFor no longer counts.
-	p = fullFleet(t, 1, time.Second, now.Add(10*time.Second), now.Add(20*time.Second))
+	p = fullFleet(t, 1, time.Second, now.Add(10*time.Second), now.Add(leadDefault+time.Minute))
 	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotCPU)
 	p.loaded(t, func(st *poolState) { st.Notes["i-0"].CPUAt = time.Now().Add(-cpuHeldFor - time.Second) })
 	if d, _ := p.Plan(ctx, 0); !d.Held {
 		t.Fatalf("an old CPU sample: %+v, want held", d)
 	}
-	p = fullFleet(t, 1, time.Second, now.Add(10*time.Second), now.Add(20*time.Second))
+	p = fullFleet(t, 1, time.Second, now.Add(10*time.Second), now.Add(leadDefault+time.Minute))
 	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotCPU)
 	loose := 5.0
 	p.R.MaxCPUPressure = &loose

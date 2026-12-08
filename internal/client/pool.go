@@ -1655,9 +1655,10 @@ func (p *Pool) briefWait(st *poolState, d *LaunchDecision, demand int, whole []i
 	s := st.sched()
 	for _, in := range st.Instances {
 		n := st.Notes[in.ID]
-		// A VM held back for CPU takes no job when a slot frees (#353).
+		// A VM held back for CPU takes no job when a slot frees (#353),
+		// unless that empties it: a one-slot VM's.
 		if in.State != provider.StateRunning || in.Target.Host == "" || n == nil || !n.Ready || n.closed() || now.Before(n.SuspectUntil) ||
-			pendingVM[in.ID] || s.Fences[in.ID] != nil || (in.Region != "" && away.avoided(in.Region)) || n.cpuHeld(p.R, now) {
+			pendingVM[in.ID] || s.Fences[in.ID] != nil || (in.Region != "" && away.avoided(in.Region)) || (n.cpuHeld(p.R, now) && s.units(p.R, in.ID) > 1) {
 			continue
 		}
 		firm, unc := s.held(p.R, in.ID)
@@ -1704,14 +1705,22 @@ func (p *Pool) releaseSoon(st *poolState, d *LaunchDecision, wholeVM bool, pendi
 	}
 	s := st.sched()
 	queued := map[string]int{} // eligible VMs: units held beyond their slots
+	// Eligible VMs held back for CPU (#353): a slot that frees there takes
+	// no job while the load stays up, but the VM takes jobs again, whatever
+	// its load, once its last job ends. firm: the units they hold.
+	hot := map[string]int{}
 	for _, in := range st.Instances {
 		n := st.Notes[in.ID]
-		// A VM held back for CPU takes no job when a slot frees (#353):
-		// its releases free nothing for this demand.
-		if n == nil || !n.Ready || n.closed() || now.Before(n.SuspectUntil) || pendingVM[in.ID] || s.Fences[in.ID] != nil || n.cpuHeld(p.R, now) {
+		if n == nil || !n.Ready || n.closed() || now.Before(n.SuspectUntil) || pendingVM[in.ID] || s.Fences[in.ID] != nil {
 			continue
 		}
-		firm, _ := s.held(p.R, in.ID)
+		firm, unc := s.held(p.R, in.ID)
+		if n.cpuHeld(p.R, now) {
+			if unc == 0 {
+				hot[in.ID] = firm
+			}
+			continue
+		}
 		queued[in.ID] = max(firm-s.units(p.R, in.ID), 0)
 	}
 	type release struct {
@@ -1720,7 +1729,9 @@ func (p *Pool) releaseSoon(st *poolState, d *LaunchDecision, wholeVM bool, pendi
 	}
 	byVM := map[string][]release{}
 	for _, a := range s.Attempts {
-		if _, ok := queued[a.VM]; !ok || a.State != attAcquired || !a.Expect.After(now) || !a.Expect.Before(now.Add(d.Lead)) {
+		_, ok := queued[a.VM]
+		_, held := hot[a.VM]
+		if !(ok || held) || a.State != attAcquired || !a.Expect.After(now) || !a.Expect.Before(now.Add(d.Lead)) {
 			continue
 		}
 		byVM[a.VM] = append(byVM[a.VM], release{a.Expect, max(a.Units, 1)})
@@ -1728,6 +1739,18 @@ func (p *Pool) releaseSoon(st *poolState, d *LaunchDecision, wholeVM bool, pendi
 	var rs []release
 	for vm, vrs := range byVM {
 		sort.Slice(vrs, func(i, j int) bool { return vrs[i].at.Before(vrs[j].at) })
+		if firm, held := hot[vm]; held {
+			// Only the release that empties it frees anything: all its
+			// slots, once every job this machine knows of there has ended.
+			freed := 0
+			for _, r := range vrs {
+				freed += r.units
+			}
+			if freed >= firm {
+				rs = append(rs, release{vrs[len(vrs)-1].at, s.units(p.R, vm)})
+			}
+			continue
+		}
 		skip := queued[vm]
 		for _, r := range vrs {
 			if skip > 0 {
