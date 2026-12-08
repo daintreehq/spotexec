@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -159,6 +160,38 @@ type Acquire struct {
 	// before it ends: the helper withdraws its scheduled drain once the
 	// slot is held, and refuses as draining if it can't.
 	Undrain string `json:"undrain,omitempty"`
+	// MaxCPUPressure is the 1-minute load per vCPU (load1 ÷ vCPUs) at or
+	// above which the runner takes no new job beside the ones it holds, and
+	// starts no command beside the ones running (#353); 0 (or absent, from
+	// an older client) never holds one back for CPU.
+	MaxCPUPressure float64 `json:"max_cpu_pressure,omitempty"`
+}
+
+// CPULoad is a runner's CPU pressure when it held a job back for it: its
+// 1-minute load average, its vCPUs, and the limit (load per vCPU) the
+// job's runner config sets (Acquire.MaxCPUPressure).
+type CPULoad struct {
+	Load1 float64 `json:"load1"`
+	CPUs  int     `json:"cpus"`
+	Limit float64 `json:"limit"`
+	// Full: the runner had no room for the job either, so its CPUs alone
+	// don't hold it back; the load is still over the limit, and would
+	// hold the job back once a slot frees.
+	Full bool `json:"full,omitempty"`
+}
+
+// String says what the load is, as a wait explains it.
+func (c CPULoad) String() string {
+	return fmt.Sprintf("load %.1f on %d vCPUs", c.Load1, c.CPUs)
+}
+
+// CPUOver reports whether load1 on cpus vCPUs is at or above limit (load
+// per vCPU). A limit of 0 (off), or a reading that isn't one, never is.
+func CPUOver(load1 float64, cpus int, limit float64) bool {
+	if !(limit > 0) || cpus <= 0 || math.IsNaN(load1) || math.IsInf(load1, 0) || load1 < 0 {
+		return false
+	}
+	return load1/float64(cpus) >= limit
 }
 
 // LifetimeDrainAhead is how long before an ephemeral VM's max_lifetime it
@@ -230,6 +263,9 @@ func RunningJobs(holders []Holder) int {
 // Waiting is sent periodically while blocked on a full runner.
 type Waiting struct {
 	Holders []Holder `json:"holders"`
+	// CPU: the runner's CPUs are over the job's limit
+	// (Acquire.MaxCPUPressure), as in Busy.
+	CPU *CPULoad `json:"cpu,omitempty"`
 }
 
 // Acquired reports the slot granted.
@@ -253,6 +289,11 @@ type Acquired struct {
 // Busy is returned when Wait=false and nothing is free.
 type Busy struct {
 	Holders []Holder `json:"holders"`
+	// CPU: the runner's CPUs are over the job's limit
+	// (Acquire.MaxCPUPressure) beside the jobs it holds: it took no new
+	// job for that, overflow included, or, with CPU.Full, it had no room
+	// either. nil when they aren't (or the gate is off).
+	CPU *CPULoad `json:"cpu,omitempty"`
 }
 
 // Entry is one file in a sync manifest. ID is the Git blob SHA-1 of the

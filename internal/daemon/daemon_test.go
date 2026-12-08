@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1413,5 +1414,19 @@ func TestRegionPacingForgottenOnceTheRegionIsEmpty(t *testing.T) {
 	}
 	if fl.regionBlind["eu-west-1"] == nil {
 		t.Fatal("pacing of a region with a pending VM forgotten")
+	}
+}
+
+// Editing max_cpu_pressure only shapes placement: it can't fix instances
+// that never became healthy, so it keeps the boot circuit breaker.
+func TestCPULimitIsNoHealthSetting(t *testing.T) {
+	a, b := 1.5, 3.0
+	r1 := &config.Runner{Name: "spot", Type: config.TypeAWSSpot, MaxCPUPressure: &a}
+	r2 := &config.Runner{Name: "spot", Type: config.TypeAWSSpot, MaxCPUPressure: &b}
+	if !reflect.DeepEqual(healthSettings(r1), healthSettings(r2)) {
+		t.Fatal("a max_cpu_pressure edit counts as a health setting")
+	}
+	if r1.MaxCPUPressure == nil || *r1.MaxCPUPressure != 1.5 {
+		t.Fatal("healthSettings changed the runner it read")
 	}
 }

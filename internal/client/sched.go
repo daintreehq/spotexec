@@ -993,7 +993,7 @@ func (p *Pool) retainedRoom(st *poolState, now time.Time, c claim) bool {
 		if f := s.Fences[w.in.ID]; f != nil && f.Owner != owner {
 			continue
 		}
-		if n := st.Notes[w.in.ID]; n != nil && now.Before(n.BusyUntil) {
+		if n := st.Notes[w.in.ID]; n.busy(p.R, now) {
 			continue
 		}
 		used, need := w.firm, 1

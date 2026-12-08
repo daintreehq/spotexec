@@ -270,6 +270,7 @@ func Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
 		reachable := 0
 		staticUp := 0 // static runners not known to be down (busy counts as up)
 		roundErrs := []string{}
+		var cpuHeld cpuHolds // runners that had room this round but held the job back for CPU
 		for _, m := range members {
 			if err := stop(); err != nil {
 				return nil, err // a slow listing used up the queue time
@@ -374,7 +375,7 @@ func Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
 					}
 				}
 				if m.pool == nil {
-					lease, holders, err := m.probeStatic(actx, req)
+					lease, busy, err := m.probeStatic(actx, req)
 					if lease != nil {
 						return accept(lease)
 					}
@@ -384,8 +385,10 @@ func Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
 						continue
 					}
 					reachable++
-					lastHolders = holders
-					if !req.Base.Exclusive && protocol.Overflowable(holders, slotsOf(m.r)) {
+					lastHolders = busy.Holders
+					cpuHeld.saw(m.r.Name, busy.CPU)
+					// Held back for CPU, it would refuse overflow too.
+					if !req.Base.Exclusive && busy.CPU == nil && protocol.Overflowable(busy.Holders, slotsOf(m.r)) {
 						overflow[m] = nil
 					}
 					continue
@@ -401,14 +404,16 @@ func Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
 						return nil, err
 					}
 					in := c.Instance
-					lease, holders, out := m.probeInstance(actx, req, c, deadline)
+					lease, busy, out := m.probeInstance(actx, req, c, deadline)
 					if out == OutUnreachable && stop() != nil {
 						out = outSkipped // a probe cut short (the caller or the deadline) proves nothing about the VM
 					}
-					// One whose jobs only prepare is asked again below.
-					over := out == OutBusy && !req.Base.Exclusive && protocol.Overflowable(holders, slotsOf(m.r))
+					// One whose jobs only prepare is asked again below,
+					// unless it was held back for CPU: it would refuse
+					// overflow too.
+					over := out == OutBusy && !req.Base.Exclusive && busy.CPU == nil && protocol.Overflowable(busy.Holders, slotsOf(m.r))
 					if !(out == OutBusy && req.Base.Exclusive) {
-						m.pool.ObserveCtx(actx, in.ID, out, in.LaunchedAt)
+						m.pool.observeBusy(actx, in.ID, out, in.LaunchedAt, busy.CPU)
 					} else {
 						// An exclusive probe finding a partly busy instance must
 						// not hide its free slots from everyone else; it still
@@ -431,7 +436,8 @@ func Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
 						break
 					}
 					if out == OutBusy {
-						lastHolders = holders
+						lastHolders = busy.Holders
+						cpuHeld.saw(in.ID, busy.CPU)
 						if over {
 							c.claim.Overflow = true
 							overflow[m] = append(overflow[m], c)
@@ -452,7 +458,7 @@ func Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
 					}
 				}
 			}
-			if lease := probeOverflow(actx, req, members, overflow, deadline); lease != nil {
+			if lease := probeOverflow(actx, req, members, overflow, deadline, &cpuHeld); lease != nil {
 				return accept(lease)
 			}
 		} else {
@@ -488,7 +494,11 @@ func Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
 		}
 		if !queued {
 			queued = true
-			req.Rep.Event("queued", map[string]any{"holders": len(lastHolders)})
+			ev := map[string]any{"holders": len(lastHolders)}
+			if len(cpuHeld) > 0 {
+				ev["cpu"] = cpuHeld.String()
+			}
+			req.Rep.Event("queued", ev)
 		}
 		if err := join(); err != nil {
 			return nil, err
@@ -636,8 +646,13 @@ func Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
 		if blockErr != nil && blocked == fleets && staticUp == 0 {
 			return nil, blockErr
 		}
-		if status == "" {
+		switch {
+		case status == "" && len(cpuHeld) > 0:
+			status = cpuHeld.String()
+		case status == "":
 			status = "all slots busy (" + describeHolders(lastHolders) + ")"
+		case len(cpuHeld) > 0:
+			status += "; " + cpuHeld.String()
 		}
 		pos := ""
 		if ticket != nil {
@@ -672,7 +687,7 @@ func Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
 // beside them (protocol.Acquire.Overflow) and wait there for a free slot
 // to run the command, which beats queueing or launching a VM. Static
 // runners are listed with no candidates.
-func probeOverflow(ctx context.Context, req AcquireRequest, members []*member, over map[*member][]candidate, deadline time.Time) *Lease {
+func probeOverflow(ctx context.Context, req AcquireRequest, members []*member, over map[*member][]candidate, deadline time.Time, cpuHeld *cpuHolds) *Lease {
 	if len(over) == 0 || req.Base.Exclusive {
 		return nil
 	}
@@ -686,20 +701,25 @@ func probeOverflow(ctx context.Context, req AcquireRequest, members []*member, o
 			return nil
 		}
 		if m.pool == nil {
-			if lease, _, _ := m.probeStatic(ctx, req); lease != nil {
+			lease, busy, _ := m.probeStatic(ctx, req)
+			if lease != nil {
 				return lease
 			}
+			cpuHeld.saw(m.r.Name, busy.CPU)
 			continue
 		}
 		for _, c := range cands {
 			if ctx.Err() != nil {
 				return nil
 			}
-			lease, _, out := m.probeInstance(ctx, req, c, deadline)
+			lease, busy, out := m.probeInstance(ctx, req, c, deadline)
 			if out == OutUnreachable && (ctx.Err() != nil || !time.Now().Before(deadline)) {
 				out = outSkipped // a cancelled probe proves nothing about the VM
 			}
-			m.pool.ObserveCtx(ctx, c.Instance.ID, out, c.Instance.LaunchedAt)
+			m.pool.observeBusy(ctx, c.Instance.ID, out, c.Instance.LaunchedAt, busy.CPU)
+			if out == OutBusy {
+				cpuHeld.saw(c.Instance.ID, busy.CPU)
+			}
 			if lease != nil {
 				return lease
 			}
@@ -744,11 +764,11 @@ func slotsOf(r *config.Runner) int {
 	return 4
 }
 
-func (m *member) probeStatic(ctx context.Context, req AcquireRequest) (*Lease, []protocol.Holder, error) {
+func (m *member) probeStatic(ctx context.Context, req AcquireRequest) (*Lease, protocol.Busy, error) {
 	if !m.ready {
 		info, err := m.p.Up(ctx, nil)
 		if err != nil {
-			return nil, nil, err
+			return nil, protocol.Busy{}, err
 		}
 		m.t, m.ready = info.Target, true
 	}
@@ -760,12 +780,12 @@ func (m *member) probeStatic(ctx context.Context, req AcquireRequest) (*Lease, [
 	}
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	lease, holders, err := tryAcquireFn(cctx, req, m.r, m.p, m.t, false)
+	lease, busy, err := tryAcquireFn(cctx, req, m.r, m.p, m.t, false)
 	if err != nil && transport.IsConnError(err) && ctx.Err() == nil { // a probe cut short proves nothing
 		m.ready = false
 		m.p.Forget()
 	}
-	return lease, holders, err
+	return lease, busy, err
 }
 
 // coverAgain re-checks, before a lower-priority fleet's launch (d, planned
@@ -823,7 +843,7 @@ func readyFirst(cands []provider.Instance, workRoot string) {
 	sort.SliceStable(cands, func(i, j int) bool { return ready[cands[i].ID] && !ready[cands[j].ID] })
 }
 
-func (m *member) probeInstance(ctx context.Context, req AcquireRequest, c candidate, until time.Time) (*Lease, []protocol.Holder, Outcome) {
+func (m *member) probeInstance(ctx context.Context, req AcquireRequest, c candidate, until time.Time) (*Lease, protocol.Busy, Outcome) {
 	in := c.Instance
 	// Room for Open to find a dead reused master (5s), dial afresh (up to
 	// 10s) and still handshake: a reconnect must not read as unreachable.
@@ -839,11 +859,11 @@ func (m *member) probeInstance(ctx context.Context, req AcquireRequest, c candid
 	// processes see the slot as taken while this acquire is in flight.
 	aid, rerr := m.pool.reserveOnCtx(ctx, in, c.claim)
 	if rerr != nil && ctx.Err() != nil {
-		return nil, nil, outSkipped // gave up waiting for the ledger: not contacted
+		return nil, protocol.Busy{}, outSkipped // gave up waiting for the ledger: not contacted
 	}
 	if errors.Is(rerr, errNoRoom) || errors.Is(rerr, errReaping) || (rerr != nil && c.claim.Reclaim != "") {
 		// A drain is cancelled only after the ledger re-checked the VM.
-		return nil, nil, outSkipped
+		return nil, protocol.Busy{}, outSkipped
 	}
 	sent := false
 	req.Base.Undrain = c.claim.Reclaim
@@ -868,7 +888,7 @@ func (m *member) probeInstance(ctx context.Context, req AcquireRequest, c candid
 	cctx, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
 	probed := time.Now()
-	lease, holders, err := tryAcquireFn(cctx, req, m.r, m.p, in.Target, false)
+	lease, busy, err := tryAcquireFn(cctx, req, m.r, m.p, in.Target, false)
 	// A slot granted once the caller gave up (out of queue time, #269) is
 	// given back unused: the VM answered, but nothing is placed on it.
 	late := lease != nil && ctx.Err() != nil
@@ -911,12 +931,12 @@ func (m *member) probeInstance(ctx context.Context, req AcquireRequest, c candid
 			m.pool.dropAttempt(aid)
 		}
 		if lease == nil && err == nil && !late {
-			m.pool.settleHolders(in.ID, holders, probed)
+			m.pool.settleHolders(in.ID, busy.Holders, probed)
 		}
 	}
 	switch {
 	case late:
-		return nil, nil, outContact
+		return nil, protocol.Busy{}, outContact
 	case lease != nil:
 		lease.InstanceID, lease.Instance = in.ID, in
 		ev := map[string]any{"runner": m.r.Name, "instance_id": in.ID, "slot": lease.Acq.Token}
@@ -924,29 +944,29 @@ func (m *member) probeInstance(ctx context.Context, req AcquireRequest, c candid
 			ev[k] = v
 		}
 		req.Rep.Event("placed", ev)
-		return lease, nil, OutAcquired
+		return lease, protocol.Busy{}, OutAcquired
 	case err == nil:
-		return nil, holders, OutBusy
+		return nil, busy, OutBusy
 	case isDraining(err):
-		return nil, nil, outDrainReply
+		return nil, protocol.Busy{}, outDrainReply
 	case isCode(err, protocol.CodeBooting):
 		m.sawBooting(req.Rep, in, err)
-		return nil, nil, OutBooting
+		return nil, protocol.Busy{}, OutBooting
 	case isCode(err, protocol.CodeBootFailed):
 		// The setup itself is broken: another VM would fail the same way.
 		m.fatal = err
-		return nil, nil, OutBootFailed
+		return nil, protocol.Busy{}, OutBootFailed
 	case isRefusal(err):
-		return nil, nil, outRefused // an answer, if not one this side knows
+		return nil, protocol.Busy{}, outRefused // an answer, if not one this side knows
 	case errors.Is(err, errReservationLost):
-		return nil, nil, outSkipped // revoked before anything was sent (#295)
+		return nil, protocol.Busy{}, outSkipped // revoked before anything was sent (#295)
 	case transport.IsSetupError(err):
 		// This machine can't connect to any VM: a local fault, which proves
 		// nothing about this one.
 		m.fatal = err
-		return nil, nil, outSkipped
+		return nil, protocol.Busy{}, outSkipped
 	}
-	return nil, nil, OutUnreachable
+	return nil, protocol.Busy{}, OutUnreachable
 }
 
 // isRefusal reports whether the helper answered an acquire with an error
@@ -1128,24 +1148,49 @@ func describeHolders(h []protocol.Holder) string {
 	return strings.Join(parts, ", ")
 }
 
+// cpuHolds lists, for one queue round, the runners (or VMs) that had room
+// for the job but held it back because their CPUs were over the runner's
+// max_cpu_pressure (#353), with their load.
+type cpuHolds []string
+
+func (c *cpuHolds) saw(name string, l *protocol.CPULoad) {
+	if l != nil && !l.Full {
+		*c = append(*c, name+" "+l.String())
+	}
+}
+
+func (c cpuHolds) String() string {
+	return "waiting for CPU: " + strings.Join(c, ", ")
+}
+
 // queueGrace is how long past the queue deadline tryAcquire waits for the
 // helper's own verdict.
 var queueGrace = time.Minute
 
-func tryAcquire(ctx context.Context, req AcquireRequest, r *config.Runner, p provider.Provider, t provider.Target, wait bool) (*Lease, []protocol.Holder, error) {
-	start := time.Now()
-	c, s, err := Connect(ctx, r, t)
-	if err != nil {
-		return nil, nil, err
-	}
-	connectMS := time.Since(start).Milliseconds()
+// acquireMsg is the acquire tryAcquire sends for req to a runner of r.
+func acquireMsg(req AcquireRequest, r *config.Runner, wait bool) protocol.Acquire {
 	a := req.Base
 	a.MaxSlots = r.MaxSlots
+	a.MaxCPUPressure = r.CPUPressureLimit()
 	a.Wait = wait
 	a.QueueMS = req.QueueTimeout.Milliseconds()
 	a.PreferSlot = req.PreferSlot
 	a.OnlySlot = req.OnlySlot
 	a.SpotWatch = r.Ephemeral()
+	return a
+}
+
+// tryAcquire asks the helper on t for a slot. A runner that has none for
+// it answers Busy: its holders, and, when it had room but its CPUs were
+// over the runner's max_cpu_pressure, the load that held the job back.
+func tryAcquire(ctx context.Context, req AcquireRequest, r *config.Runner, p provider.Provider, t provider.Target, wait bool) (*Lease, protocol.Busy, error) {
+	start := time.Now()
+	c, s, err := Connect(ctx, r, t)
+	if err != nil {
+		return nil, protocol.Busy{}, err
+	}
+	connectMS := time.Since(start).Milliseconds()
+	a := acquireMsg(req, r, wait)
 	if req.onSend != nil {
 		if err := req.onSend(); err != nil {
 			if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
@@ -1153,12 +1198,12 @@ func tryAcquire(ctx context.Context, req AcquireRequest, r *config.Runner, p pro
 			} else {
 				s.Close()
 			}
-			return nil, nil, fmt.Errorf("recording the acquire in the fleet ledger: %w", err)
+			return nil, protocol.Busy{}, fmt.Errorf("recording the acquire in the fleet ledger: %w", err)
 		}
 	}
 	if err := s.Conn.Send(protocol.TypeAcquire, a); err != nil {
 		s.Close()
-		return nil, nil, err
+		return nil, protocol.Busy{}, err
 	}
 	// The helper enforces the queue deadline; this backstop (with room for
 	// its reply) covers a helper that heartbeats but never answers.
@@ -1172,7 +1217,7 @@ func tryAcquire(ctx context.Context, req AcquireRequest, r *config.Runner, p pro
 		env, err := s.Expect(qctx, protocol.TypeAcquired, protocol.TypeBusy, protocol.TypeWaiting)
 		if err != nil && qctx.Err() != nil && ctx.Err() == nil {
 			s.Abort()
-			return nil, nil, &gaveUpError{&transport.RemoteError{ErrorMsg: protocol.ErrorMsg{Code: protocol.CodeQueueTimeout,
+			return nil, protocol.Busy{}, &gaveUpError{&transport.RemoteError{ErrorMsg: protocol.ErrorMsg{Code: protocol.CodeQueueTimeout,
 				Message: fmt.Sprintf("no slot on %s within %s (the runner never answered)", r.Name, req.QueueTimeout.Round(time.Second))}}}
 		}
 		if err != nil {
@@ -1181,30 +1226,34 @@ func tryAcquire(ctx context.Context, req AcquireRequest, r *config.Runner, p pro
 			} else {
 				s.Close()
 			}
-			return nil, nil, err
+			return nil, protocol.Busy{}, err
 		}
 		switch env.Type {
 		case protocol.TypeBusy:
 			var b protocol.Busy
 			_ = env.Unmarshal(&b)
 			s.Close()
-			return nil, b.Holders, nil
+			return nil, b, nil
 		case protocol.TypeWaiting:
 			var w protocol.Waiting
 			_ = env.Unmarshal(&w)
-			req.Rep.Status("waiting for a slot on %s (%s) %s", r.Name, describeHolders(w.Holders), ui.Dur(time.Since(start)))
+			if w.CPU != nil && !w.CPU.Full {
+				req.Rep.Status("waiting for CPU on %s: %s %s", r.Name, w.CPU, ui.Dur(time.Since(start)))
+			} else {
+				req.Rep.Status("waiting for a slot on %s (%s) %s", r.Name, describeHolders(w.Holders), ui.Dur(time.Since(start)))
+			}
 			continue
 		}
 		var acq protocol.Acquired
 		if err := env.Unmarshal(&acq); err != nil {
 			s.Close()
-			return nil, nil, err
+			return nil, protocol.Busy{}, err
 		}
 		req.Rep.Event("slot_acquired", map[string]any{
 			"runner": r.Name, "slot": acq.Token, "workspace_slot": acq.Slot, "connect_ms": connectMS,
 			"waited_ms": acq.WaitedMS, "host": t.String(),
 		})
-		return &Lease{Runner: r, Provider: p, Target: t, Client: c, Sess: s, Acq: acq}, nil, nil
+		return &Lease{Runner: r, Provider: p, Target: t, Client: c, Sess: s, Acq: acq}, protocol.Busy{}, nil
 	}
 }
 

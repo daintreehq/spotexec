@@ -163,10 +163,6 @@ func (s *Session) planRunMemory(e protocol.Exec) {
 // job runs in it: one of spotexec's own Linux VMs (see planMemory).
 var poolPlanned = func() bool { return runtime.GOOS == "linux" && spotexecVM() }
 
-// memGateBusy is memoryWait's (and tryRun's) answer when another job held
-// the run gate: nothing was learned.
-const memGateBusy = "\x00busy"
-
 // memoryWait says why this session's command can't start yet for memory,
 // or "" when it can: called under the run gate, with permit (the one it
 // would take) free. Anything it can't read lets the command start, as a

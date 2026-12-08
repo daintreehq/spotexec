@@ -87,7 +87,11 @@ type runnerStatus struct {
 	// LaunchHolds: the regions a fleet launches nothing into for now, and
 	// why (on the fleet's first row).
 	LaunchHolds map[string]provider.RegionHold `json:"launch_holds,omitempty"`
-	r           *config.Runner
+	// CPUHeld: the VM's CPU pressure holds new runs back (#353): it holds
+	// jobs, and its load per vCPU is at or above the runner's
+	// max_cpu_pressure (Limit).
+	CPUHeld *protocol.CPULoad `json:"cpu_held,omitempty"`
+	r       *config.Runner
 	// unlisted marks a row standing for a region whose instances
 	// couldn't be listed.
 	unlisted bool
@@ -424,6 +428,9 @@ func printStatus(w *os.File, sts []runnerStatus, cfg *config.Config) {
 			}
 			if h.CPUs > 0 && h.Load1 > 0 {
 				load = fmt.Sprintf("%.1f/%d", h.Load1, h.CPUs)
+				if cpuHeldBack(s.r, h) != nil {
+					load += " held" // explained below the table
+				}
 			}
 			if h.MemTotalMB > 0 {
 				mem = fmt.Sprintf("%.1f/%.0fG", float64(h.MemAvailMB)/1024, float64(h.MemTotalMB)/1024)
@@ -476,6 +483,10 @@ func printStatus(w *os.File, sts []runnerStatus, cfg *config.Config) {
 		if s.Helper == nil {
 			continue
 		}
+		if c := cpuHeldBack(s.r, s.Helper); c != nil {
+			fmt.Fprintf(w, "  %s: held back for CPU: %s is at or over max_cpu_pressure (%g per vCPU): it takes no new runs, nor starts another command, until its load drops below %.1f\n",
+				s.Name, c, c.Limit, c.Limit*float64(c.CPUs))
+		}
 		for _, h := range s.Helper.Holders {
 			age := time.Since(time.UnixMilli(h.StartedAt)).Round(time.Second)
 			doing := ""
@@ -492,6 +503,26 @@ func printStatus(w *os.File, sts []runnerStatus, cfg *config.Config) {
 			fmt.Fprintf(w, "  %s waiting for workspace slot %d: %s  (%s, %s pid %d, %s)\n", s.Name, h.Slot, h.Client.Command, age, h.Client.Host, h.Client.PID, h.Client.Worktree)
 		}
 	}
+}
+
+// cpuHeldBack is the CPU pressure holding a VM back from new runs, as its
+// helper applies r's max_cpu_pressure (#353): it holds a job, and its
+// load per vCPU is at or above the limit. nil when it isn't held back, or
+// an exclusive run holds the whole VM (that, not its CPUs, keeps new runs
+// out).
+func cpuHeldBack(r *config.Runner, h *helper.Status) *protocol.CPULoad {
+	if r == nil || h == nil || exclusiveHeld(h.Holders) {
+		return nil
+	}
+	held := false
+	for _, x := range h.Holders {
+		held = held || x.HelperPID != 0
+	}
+	limit := r.CPUPressureLimit()
+	if !held || !protocol.CPUOver(h.Load1, h.CPUs, limit) {
+		return nil
+	}
+	return &protocol.CPULoad{Load1: h.Load1, CPUs: h.CPUs, Limit: limit}
 }
 
 // jobPhases counts a VM's jobs by what they do: run a command (or hold
@@ -597,6 +628,9 @@ func cmdStatus() *cobra.Command {
 func writeStatusJSON(w io.Writer, sts []runnerStatus) error {
 	if sts == nil {
 		sts = []runnerStatus{}
+	}
+	for i := range sts {
+		sts[i].CPUHeld = cpuHeldBack(sts[i].r, sts[i].Helper)
 	}
 	return json.NewEncoder(w).Encode(struct {
 		FormatVersion int            `json:"format_version"`

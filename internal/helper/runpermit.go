@@ -33,7 +33,7 @@ func (s *Session) takeRun() (canceled bool, err error) {
 		return false, nil
 	}
 	start := time.Now()
-	noticed := "" // why it waits ("slots" or "memory"), once it does
+	noticed := "" // why it waits (waitSlots, waitMemory or waitCPU), once it does
 	unwait := func() {
 		if noticed != "" {
 			s.updateHolder(func(h *protocol.Holder) { h.Phase = "" })
@@ -55,21 +55,27 @@ func (s *Session) takeRun() (canceled bool, err error) {
 			}
 			if q := time.Duration(s.acq.QueueMS) * time.Millisecond; q > 0 && time.Since(start) > q {
 				unwait()
-				if noticed == "memory" {
+				switch noticed {
+				case waitMemory:
 					return false, perr(protocol.CodeQueueTimeout, "no room in the runner's memory pool to run the command within %s", q)
+				case waitCPU:
+					return false, perr(protocol.CodeQueueTimeout, "the command didn't start within %s: the runner's CPUs were over max_cpu_pressure", q)
 				}
 				return false, perr(protocol.CodeQueueTimeout, "no free slot to run the command within %s", q)
 			}
 		}
-		got, memWait, err := s.tryRun()
+		got, reason, msg, err := s.tryRun()
 		if err != nil {
 			return false, err
 		}
 		if got {
 			if noticed != "" {
 				what := "a free slot"
-				if noticed == "memory" {
+				switch noticed {
+				case waitMemory:
 					what = "memory"
+				case waitCPU:
+					what = "CPU"
 				}
 				_ = s.c.Send(protocol.TypeEvent, protocol.Event{Name: "run_slot", Message: fmt.Sprintf("waited %s for %s", time.Since(start).Round(100*time.Millisecond), what)})
 			}
@@ -78,14 +84,13 @@ func (s *Session) takeRun() (canceled bool, err error) {
 		if noticed == "" {
 			s.updateHolder(func(h *protocol.Holder) { h.Phase = protocol.PhaseRunWait })
 		}
-		// Told once per reason: memory's figures change on every attempt.
-		// A gate another job held says nothing new.
-		reason, msg := "slots", fmt.Sprintf("all %d slots are running commands; waiting for one to finish", s.maxSlots)
+		// Told once per reason: memory's and CPU's figures change on every
+		// attempt. A gate another job held says nothing new.
 		switch {
-		case memWait == memGateBusy && noticed != "":
+		case reason == waitGateBusy && noticed != "":
 			reason = noticed
-		case memWait != "" && memWait != memGateBusy:
-			reason, msg = "memory", memWait
+		case reason == waitGateBusy || reason == waitSlots:
+			reason, msg = waitSlots, fmt.Sprintf("all %d slots are running commands; waiting for one to finish", s.maxSlots)
 		}
 		if reason != noticed {
 			noticed = reason
@@ -95,28 +100,36 @@ func (s *Session) takeRun() (canceled bool, err error) {
 	}
 }
 
+// Why a job waits for its run permit (tryRun).
+const (
+	waitSlots    = "slots"  // every permit is held
+	waitMemory   = "memory" // a permit is free, but the memory pool has no room for the command
+	waitCPU      = "cpu"    // a permit is free, but the CPUs are over max_cpu_pressure
+	waitGateBusy = "busy"   // another job held the run gate: nothing was learned
+)
+
 // errWithdrawn ends a run-permit wait the client withdrew
 // (protocol.TypeWithdraw): nothing ran, and the job goes elsewhere.
 var errWithdrawn = errors.New("withdrawn while waiting for a run permit")
 
 // tryRun takes a free run permit if there is room for one, under the run
 // gate: two jobs counting at once could each see the last one free, or
-// count each other's probes as held. memWait says why it didn't when a
-// permit is free but the memory pool has no room for the command, or is
-// memGateBusy when another job held the gate.
-func (s *Session) tryRun() (got bool, memWait string, err error) {
+// count each other's probes as held. When it doesn't, reason says why
+// (waitSlots, waitMemory, waitCPU or waitGateBusy), and msg explains a
+// wait for memory or CPU.
+func (s *Session) tryRun() (got bool, reason, msg string, err error) {
 	// Held for an instant: a brief wait at most, so the outer loop's
 	// cancel and timeout checks stay current.
 	var gate *flock
 	for deadline := time.Now().Add(100 * time.Millisecond); gate == nil; {
 		g, ok, err := tryLock(s.layout.RunGate())
 		if err != nil {
-			return false, "", err
+			return false, "", "", err
 		}
 		if ok {
 			gate = g
 		} else if time.Now().After(deadline) {
-			return false, memGateBusy, nil // try again on the next attempt
+			return false, waitGateBusy, "", nil // try again on the next attempt
 		} else {
 			time.Sleep(5 * time.Millisecond)
 		}
@@ -125,31 +138,35 @@ func (s *Session) tryRun() (got bool, memWait string, err error) {
 	for _, i := range s.runPermits() {
 		l, ok, err := tryLock(s.layout.RunLock(i))
 		if err != nil {
-			return false, "", err
+			return false, "", "", err
 		}
 		if ok {
 			if s.stopping.Load() { // own would park, holding the gate
 				l.Unlock()
-				return false, "", perr(protocol.CodeShutdown, "the runner is shutting down")
+				return false, "", "", perr(protocol.CodeShutdown, "the runner is shutting down")
+			}
+			if why := s.cpuWait(i); why != "" {
+				l.Unlock()
+				return false, waitCPU, why, nil
 			}
 			if why := s.memoryWait(i); why != "" {
 				l.Unlock()
-				return false, why, nil
+				return false, waitMemory, why, nil
 			}
 			// Before the gate opens: the next job to look counts this
 			// command's reservation. Without it, the permit isn't taken.
 			if err := writeJSON(s.layout.RunMem(i), s.runMem); err != nil {
 				l.Unlock()
-				return false, "", fmt.Errorf("recording the command's memory with its run permit: %w", err)
+				return false, "", "", fmt.Errorf("recording the command's memory with its run permit: %w", err)
 			}
 			s.own(func() {
 				s.run, s.runIdx = l, i
 				s.updateHolder(func(h *protocol.Holder) { h.Phase, h.Run = protocol.PhaseRun, i })
 			})
-			return true, "", nil
+			return true, "", "", nil
 		}
 	}
-	return false, "", nil
+	return false, waitSlots, "", nil
 }
 
 // runPermits lists the run permits this job may take: none once permits
