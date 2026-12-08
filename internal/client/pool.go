@@ -71,6 +71,8 @@ type note struct {
 	CPUs     int       `json:"cpus,omitempty"`
 	CPUAt    time.Time `json:"cpu_at,omitempty"`
 	BusyCPU  bool      `json:"busy_cpu,omitempty"`
+	// CPUJobs: the jobs the VM held then (any machine's).
+	CPUJobs int `json:"cpu_jobs,omitempty"`
 	// BootSeenAt: when a probe last found its helper still running
 	// first-boot setup, so its first ready probe times its launch. (Not a
 	// failure to answer: a VM that was ready unobserved can fail one too.)
@@ -116,6 +118,19 @@ type note struct {
 // VM that stays hot stays held; a sample that no probe renews (the VM
 // cooled, or filled, and answers only as full) soon stops counting.
 var cpuHeldFor = 15 * time.Second
+
+// jobsOf counts the jobs among holders: a run holding several tokens
+// (exclusive) counts once, and a token without its record (a probe
+// testing it) not at all, as the helper counts them.
+func jobsOf(hs []protocol.Holder) int {
+	pids := map[int]bool{}
+	for _, h := range hs {
+		if h.HelperPID != 0 {
+			pids[h.HelperPID] = true
+		}
+	}
+	return len(pids)
+}
 
 // cpuHeld reports whether the load a probe saw recently holds r's jobs
 // back (its max_cpu_pressure): a VM whose CPUs are oversubscribed, where
@@ -761,12 +776,13 @@ func (p *Pool) Observe(id string, o Outcome, launchedAt time.Time) {
 // the observation) when ctx ends: an acquire out of queue time doesn't
 // wait on a stopped process holding it (#295).
 func (p *Pool) ObserveCtx(ctx context.Context, id string, o Outcome, launchedAt time.Time) {
-	p.observeBusy(ctx, id, o, launchedAt, nil)
+	p.observeBusy(ctx, id, o, launchedAt, protocol.Busy{})
 }
 
-// observeBusy is ObserveCtx with what a busy reply said: cpu, the load
-// that held the job back when the VM had room for it (#353), or nil.
-func (p *Pool) observeBusy(ctx context.Context, id string, o Outcome, launchedAt time.Time, cpu *protocol.CPULoad) {
+// observeBusy is ObserveCtx with what a busy reply said: its CPU sample
+// (#353), and the jobs the VM held.
+func (p *Pool) observeBusy(ctx context.Context, id string, o Outcome, launchedAt time.Time, b protocol.Busy) {
+	cpu := b.CPU
 	if o == outSkipped {
 		return
 	}
@@ -788,7 +804,7 @@ func (p *Pool) observeBusy(ctx context.Context, id string, o Outcome, launchedAt
 			// job, as any full VM's hint does.
 			n.BusyCPU = cpu != nil && !cpu.Full
 			if cpu != nil {
-				n.CPULoad1, n.CPUs, n.CPUAt = cpu.Load1, cpu.CPUs, now
+				n.CPULoad1, n.CPUs, n.CPUAt, n.CPUJobs = cpu.Load1, cpu.CPUs, now, jobsOf(b.Holders)
 			}
 		case OutDraining:
 			n.Draining = true
@@ -1655,13 +1671,16 @@ func (p *Pool) briefWait(st *poolState, d *LaunchDecision, demand int, whole []i
 	s := st.sched()
 	for _, in := range st.Instances {
 		n := st.Notes[in.ID]
-		// A VM held back for CPU takes no job when a slot frees (#353),
-		// unless that empties it: a one-slot VM's.
 		if in.State != provider.StateRunning || in.Target.Host == "" || n == nil || !n.Ready || n.closed() || now.Before(n.SuspectUntil) ||
-			pendingVM[in.ID] || s.Fences[in.ID] != nil || (in.Region != "" && away.avoided(in.Region)) || (n.cpuHeld(p.R, now) && s.units(p.R, in.ID) > 1) {
+			pendingVM[in.ID] || s.Fences[in.ID] != nil || (in.Region != "" && away.avoided(in.Region)) {
 			continue
 		}
 		firm, unc := s.held(p.R, in.ID)
+		// A VM held back for CPU takes no job when a slot frees (#353),
+		// unless that empties it: its one job, this machine's, ends.
+		if n.cpuHeld(p.R, now) && (unc > 0 || firm != 1 || s.jobsOn(in.ID) != 1 || n.CPUJobs > 1) {
+			continue
+		}
 		// A slot this machine released here moments ago, which a probe's
 		// busy hint still hides from readyRoom (the probe saw the VM full
 		// before the release, or before the helper had let the slot go):
@@ -1706,8 +1725,10 @@ func (p *Pool) releaseSoon(st *poolState, d *LaunchDecision, wholeVM bool, pendi
 	s := st.sched()
 	queued := map[string]int{} // eligible VMs: units held beyond their slots
 	// Eligible VMs held back for CPU (#353): a slot that frees there takes
-	// no job while the load stays up, but the VM takes jobs again, whatever
-	// its load, once its last job ends. firm: the units they hold.
+	// no job while the load stays up, but the VM takes one job, whatever
+	// its load, once its last job ends. Only a VM all of whose jobs (as its
+	// helper last counted them) are this machine's can be seen to empty.
+	// firm: the units they hold.
 	hot := map[string]int{}
 	for _, in := range st.Instances {
 		n := st.Notes[in.ID]
@@ -1716,7 +1737,7 @@ func (p *Pool) releaseSoon(st *poolState, d *LaunchDecision, wholeVM bool, pendi
 		}
 		firm, unc := s.held(p.R, in.ID)
 		if n.cpuHeld(p.R, now) {
-			if unc == 0 {
+			if unc == 0 && firm > 0 && s.jobsOn(in.ID) >= n.CPUJobs {
 				hot[in.ID] = firm
 			}
 			continue
@@ -1740,14 +1761,14 @@ func (p *Pool) releaseSoon(st *poolState, d *LaunchDecision, wholeVM bool, pendi
 	for vm, vrs := range byVM {
 		sort.Slice(vrs, func(i, j int) bool { return vrs[i].at.Before(vrs[j].at) })
 		if firm, held := hot[vm]; held {
-			// Only the release that empties it frees anything: all its
-			// slots, once every job this machine knows of there has ended.
+			// Only the release that empties it frees anything, and one
+			// slot: once every job there has ended.
 			freed := 0
 			for _, r := range vrs {
 				freed += r.units
 			}
 			if freed >= firm {
-				rs = append(rs, release{vrs[len(vrs)-1].at, s.units(p.R, vm)})
+				rs = append(rs, release{vrs[len(vrs)-1].at, 1})
 			}
 			continue
 		}

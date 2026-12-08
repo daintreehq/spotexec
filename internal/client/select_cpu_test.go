@@ -13,6 +13,18 @@ import (
 
 var hotCPU = &protocol.CPULoad{Load1: 30.4, CPUs: 8, Limit: config.DefaultMaxCPUPressure}
 
+// jobHolders is n jobs' holder records, one token each.
+func jobHolders(n int) []protocol.Holder {
+	var hs []protocol.Holder
+	for i := 1; i <= n; i++ {
+		hs = append(hs, protocol.Holder{Token: i, HelperPID: 100 + i, Phased: true, Phase: protocol.PhaseRun, Run: i})
+	}
+	return hs
+}
+
+// hotBusy is a busy reply holding a job back for CPU on a VM with n jobs.
+func hotBusy(n int) protocol.Busy { return protocol.Busy{Holders: jobHolders(n), CPU: hotCPU} }
+
 // cpuHelpers scripts the helpers' answers to acquires, recording each
 // request by host.
 func cpuHelpers(t *testing.T, answer func(host string, a protocol.Acquire) (*Lease, protocol.Busy)) func(host string) []protocol.Acquire {
@@ -136,35 +148,48 @@ func TestCPUHeldVMHoldsNoLaunch(t *testing.T) {
 		if d, _ := p.Plan(ctx, 0); !d.Held {
 			t.Fatalf("%s: %+v, want held before the CPU hold is seen", c.name, d)
 		}
-		p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotCPU)
+		p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotBusy(2))
 		if d, err := p.Plan(ctx, 0); err != nil || !d.Launch || d.Held {
 			t.Fatalf("%s: %+v %v, want a launch", c.name, d, err)
 		}
 	}
-	// Every job there ends within the lead: the last release empties it.
+	// Every job there ends within the lead: the last release empties it,
+	// and it takes one job then.
 	p := fullFleet(t, 1, time.Second, now.Add(10*time.Second), now.Add(20*time.Second))
-	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotCPU)
+	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotBusy(2))
 	if d, _ := p.Plan(ctx, 0); !d.Held || d.FreeIn <= 10*time.Second || d.FreeIn > 20*time.Second {
 		t.Fatalf("the VM empties in 20s: %+v, want held until it does", d)
+	}
+	p = fullFleet(t, 2, time.Second, now.Add(10*time.Second), now.Add(20*time.Second))
+	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotBusy(2))
+	if d, _ := p.Plan(ctx, 0); !d.Launch {
+		t.Fatalf("two waiting on a VM that empties: %+v, want a launch (it takes one job while hot)", d)
+	}
+	// Another machine's job there (its helper counted three) may outlast
+	// this machine's: the VM can't be seen to empty.
+	p = fullFleet(t, 1, time.Second, now.Add(10*time.Second), now.Add(20*time.Second))
+	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotBusy(3))
+	if d, _ := p.Plan(ctx, 0); !d.Launch || d.Held {
+		t.Fatalf("another machine's job on the hot VM: %+v, want a launch", d)
 	}
 	// A VM that is full as well as hot renews the sample: a release that
 	// leaves a job there still holds nothing back.
 	p = fullFleet(t, 1, time.Second, now.Add(10*time.Second), now.Add(leadDefault+time.Minute))
 	full := *hotCPU
 	full.Full = true
-	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, &full)
+	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, protocol.Busy{Holders: jobHolders(2), CPU: &full})
 	if d, _ := p.Plan(ctx, 0); !d.Launch || d.Held {
 		t.Fatalf("full and hot: %+v, want a launch", d)
 	}
 	// A sample no probe has renewed for cpuHeldFor no longer counts.
 	p = fullFleet(t, 1, time.Second, now.Add(10*time.Second), now.Add(leadDefault+time.Minute))
-	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotCPU)
+	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotBusy(2))
 	p.loaded(t, func(st *poolState) { st.Notes["i-0"].CPUAt = time.Now().Add(-cpuHeldFor - time.Second) })
 	if d, _ := p.Plan(ctx, 0); !d.Held {
 		t.Fatalf("an old CPU sample: %+v, want held", d)
 	}
 	p = fullFleet(t, 1, time.Second, now.Add(10*time.Second), now.Add(leadDefault+time.Minute))
-	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotCPU)
+	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotBusy(2))
 	loose := 5.0
 	p.R.MaxCPUPressure = &loose
 	if d, _ := p.Plan(ctx, 0); !d.Held {
@@ -193,34 +218,34 @@ func TestCPUHintHidesVMOnlyFromHeldJobs(t *testing.T) {
 		}
 		return len(ins), len(rs)
 	}
-	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotCPU)
+	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotBusy(2))
 	if c, r := visible(nil); c != 0 || r != 0 {
 		t.Fatalf("held back at the default limit, yet offered: candidates %d, ranked %d", c, r)
 	}
 	if c, r := visible(&off); c != 1 || r != 1 {
 		t.Fatalf("gate off: candidates %d, ranked %d, want the VM", c, r)
 	}
-	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, nil) // full
+	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, protocol.Busy{}) // full
 	if c, r := visible(&off); c != 0 || r != 0 {
 		t.Fatalf("a full VM offered with the gate off: candidates %d, ranked %d", c, r)
 	}
 	// A full VM that is hot too hides from every job.
 	full := *hotCPU
 	full.Full = true
-	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, &full)
+	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, protocol.Busy{Holders: jobHolders(2), CPU: &full})
 	if c, r := visible(&off); c != 0 || r != 0 {
 		t.Fatalf("a full, hot VM offered with the gate off: candidates %d, ranked %d", c, r)
 	}
 	// A connection or boot cooldown after a CPU hold hides the VM from
 	// every job.
 	for _, o := range []Outcome{outRefused, OutBooting} {
-		p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotCPU)
-		p.observeBusy(ctx, "i-0", o, time.Now(), nil)
+		p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotBusy(2))
+		p.observeBusy(ctx, "i-0", o, time.Now(), protocol.Busy{})
 		if c, r := visible(&off); c != 0 || r != 0 {
 			t.Fatalf("outcome %v: a cooldown after a CPU hold ignored with the gate off: candidates %d, ranked %d", o, c, r)
 		}
 	}
-	p.observeBusy(ctx, "i-0", OutAcquired, time.Time{}, nil)
+	p.observeBusy(ctx, "i-0", OutAcquired, time.Time{}, protocol.Busy{})
 	p.loaded(t, func(st *poolState) {
 		if n := st.Notes["i-0"]; n.cpuHeld(&config.Runner{}, time.Now()) {
 			t.Fatal("still held back for CPU after it took a job")
