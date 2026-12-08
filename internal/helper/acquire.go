@@ -131,7 +131,7 @@ capacity:
 		}
 		if a.QueueMS > 0 && time.Now().After(deadline) {
 			if cpu != nil {
-				return perr(protocol.CodeQueueTimeout, "the runner's CPUs stayed over max_cpu_pressure (%s) for %s", cpu, time.Duration(a.QueueMS)*time.Millisecond)
+				return perr(protocol.CodeQueueTimeout, "no slot within %s: the runner's CPUs were over max_cpu_pressure (%s)", time.Duration(a.QueueMS)*time.Millisecond, cpu)
 			}
 			return perr(protocol.CodeQueueTimeout, "no free slot within %s", time.Duration(a.QueueMS)*time.Millisecond)
 		}
@@ -487,15 +487,16 @@ func (s *Session) reserveCapacity(a protocol.Acquire, own int, only bool, holder
 			if len(hs) >= n && (!a.Overflow || running(hs) >= n) {
 				continue
 			}
-			// Room, but CPUs over the job's limit: no new job beside the
-			// ones held (#353), overflow included.
-			if c, over := admitCPU(a, hs); over {
-				cpu = c
-				break
-			}
 			top := n
 			if a.Overflow {
 				top = admit
+			}
+			// Room, but CPUs over the job's limit: no new job beside the
+			// ones held (#353), overflow included. A runner whose every
+			// token is held is full, whatever its load.
+			if c, over := admitCPU(a, hs); over && len(hs) < top {
+				cpu = c
+				break
 			}
 			for i := 1; i <= top; i++ {
 				l, ok, err := tryLock(s.layout.TokenLock(i))

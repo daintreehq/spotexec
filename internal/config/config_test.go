@@ -1506,7 +1506,7 @@ func TestMaxCPUPressure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string]float64{"aws": DefaultMaxCPUPressure, "off": 0, "tight": 1.25} {
+	for name, want := range map[string]float64{"aws": 1.5, "off": 0, "tight": 1.25} {
 		if got := g.Runners[name].CPUPressureLimit(); got != want {
 			t.Errorf("%s: limit %g, want %g", name, got, want)
 		}

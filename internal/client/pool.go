@@ -63,6 +63,14 @@ type note struct {
 	Ready        bool      `json:"ready,omitempty"`
 	ReadyAt      time.Time `json:"ready_at,omitempty"`
 	SawFull      bool      `json:"saw_full,omitempty"` // observed with every slot taken
+	// The load a probe last saw hold a job back for CPU (#353): load1 on
+	// CPUs vCPUs, at CPUAt. BusyCPU: the busy hint (BusyUntil) is that
+	// hold alone (the VM had room), so it hides the VM only from jobs whose
+	// own max_cpu_pressure it holds back (cpuHeld).
+	CPULoad1 float64   `json:"cpu_load1,omitempty"`
+	CPUs     int       `json:"cpus,omitempty"`
+	CPUAt    time.Time `json:"cpu_at,omitempty"`
+	BusyCPU  bool      `json:"busy_cpu,omitempty"`
 	// BootSeenAt: when a probe last found its helper still running
 	// first-boot setup, so its first ready probe times its launch. (Not a
 	// failure to answer: a VM that was ready unobserved can fail one too.)
@@ -103,6 +111,26 @@ type note struct {
 // it is draining (or retiring), or no longer matches the runner's
 // requirements (it then idles out, and replacements launch for waiting
 // demand).
+// cpuHeldFor is how long a CPU hold a probe saw counts once no probe has
+// seen it again: the load average falls over a minute or so, so slots
+// that free on the VM meanwhile don't lift the hold.
+var cpuHeldFor = time.Minute
+
+// cpuHeld reports whether the load a probe saw recently holds r's jobs
+// back (its max_cpu_pressure): a VM whose CPUs are oversubscribed, where
+// a slot that frees takes no new job.
+func (n *note) cpuHeld(r *config.Runner, now time.Time) bool {
+	return n != nil && !n.CPUAt.IsZero() && now.Sub(n.CPUAt) < cpuHeldFor && protocol.CPUOver(n.CPULoad1, n.CPUs, r.CPUPressureLimit())
+}
+
+// busy reports whether a probe's busy hint hides the VM from r's jobs: a
+// full VM's from every job, a CPU hold's only from jobs it holds back (a
+// project that turns max_cpu_pressure off, or sets it higher, may still
+// use the VM).
+func (n *note) busy(r *config.Runner, now time.Time) bool {
+	return n != nil && now.Before(n.BusyUntil) && (!n.BusyCPU || n.cpuHeld(r, now))
+}
+
 func (n *note) closed() bool { return n != nil && (n.Draining || n.Retiring || n.Mismatch != "") }
 
 type launchRec struct {
@@ -681,7 +709,7 @@ func (p *Pool) Candidates(ctx context.Context, exclude map[string]bool) (out []p
 			if !n.closed() {
 				usable++
 			}
-			if n != nil && (n.closed() || n.reaping(now) || now.Before(n.SuspectUntil) || now.Before(n.BusyUntil)) {
+			if n != nil && (n.closed() || n.reaping(now) || now.Before(n.SuspectUntil) || n.busy(p.R, now)) {
 				continue
 			}
 			out = append(out, in)
@@ -732,6 +760,12 @@ func (p *Pool) Observe(id string, o Outcome, launchedAt time.Time) {
 // the observation) when ctx ends: an acquire out of queue time doesn't
 // wait on a stopped process holding it (#295).
 func (p *Pool) ObserveCtx(ctx context.Context, id string, o Outcome, launchedAt time.Time) {
+	p.observeBusy(ctx, id, o, launchedAt, nil)
+}
+
+// observeBusy is ObserveCtx with what a busy reply said: cpu, the load
+// that held the job back when the VM had room for it (#353), or nil.
+func (p *Pool) observeBusy(ctx context.Context, id string, o Outcome, launchedAt time.Time, cpu *protocol.CPULoad) {
 	if o == outSkipped {
 		return
 	}
@@ -744,10 +778,15 @@ func (p *Pool) ObserveCtx(ctx context.Context, id string, o Outcome, launchedAt 
 			// It just took a job: a busy hint from before (one an overflow
 			// request then got past) no longer holds.
 			n.LastUsed, n.SuspectUntil, n.Failures, n.Reached, n.BusyUntil = now, time.Time{}, 0, now, time.Time{}
+			n.BusyCPU, n.CPUAt = false, time.Time{} // it took one: no longer held back (as far as anyone knows)
 		case OutBusy:
 			st.markReady(id, now)
 			n.SawFull = true
 			n.BusyUntil, n.SuspectUntil, n.Failures, n.Reached = now.Add(busyHintFor), time.Time{}, 0, now
+			n.BusyCPU = cpu != nil
+			if cpu != nil {
+				n.CPULoad1, n.CPUs, n.CPUAt = cpu.Load1, cpu.CPUs, now
+			}
 		case OutDraining:
 			n.Draining = true
 		case outDrainReply:
@@ -1613,8 +1652,9 @@ func (p *Pool) briefWait(st *poolState, d *LaunchDecision, demand int, whole []i
 	s := st.sched()
 	for _, in := range st.Instances {
 		n := st.Notes[in.ID]
+		// A VM held back for CPU takes no job when a slot frees (#353).
 		if in.State != provider.StateRunning || in.Target.Host == "" || n == nil || !n.Ready || n.closed() || now.Before(n.SuspectUntil) ||
-			pendingVM[in.ID] || s.Fences[in.ID] != nil || (in.Region != "" && away.avoided(in.Region)) {
+			pendingVM[in.ID] || s.Fences[in.ID] != nil || (in.Region != "" && away.avoided(in.Region)) || n.cpuHeld(p.R, now) {
 			continue
 		}
 		firm, unc := s.held(p.R, in.ID)
@@ -1663,7 +1703,9 @@ func (p *Pool) releaseSoon(st *poolState, d *LaunchDecision, wholeVM bool, pendi
 	queued := map[string]int{} // eligible VMs: units held beyond their slots
 	for _, in := range st.Instances {
 		n := st.Notes[in.ID]
-		if n == nil || !n.Ready || n.closed() || now.Before(n.SuspectUntil) || pendingVM[in.ID] || s.Fences[in.ID] != nil {
+		// A VM held back for CPU takes no job when a slot frees (#353):
+		// its releases free nothing for this demand.
+		if n == nil || !n.Ready || n.closed() || now.Before(n.SuspectUntil) || pendingVM[in.ID] || s.Fences[in.ID] != nil || n.cpuHeld(p.R, now) {
 			continue
 		}
 		firm, _ := s.held(p.R, in.ID)
@@ -1759,7 +1801,7 @@ func (p *Pool) readyRoom(st *poolState, need, total, covered int, whole []int, a
 		if !(w.eligible || w.reclaim) || !w.ready || pendingVM[w.in.ID] || s.Fences[w.in.ID] != nil {
 			continue
 		}
-		if n := st.Notes[w.in.ID]; n.reaping(now) || now.Before(n.BusyUntil) {
+		if n := st.Notes[w.in.ID]; n.reaping(now) || n.busy(p.R, now) {
 			continue
 		}
 		if w.in.Region != "" && away.avoided(w.in.Region) {

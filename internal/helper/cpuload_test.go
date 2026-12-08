@@ -97,20 +97,36 @@ func TestAdmissionHeldBackForCPU(t *testing.T) {
 	}
 }
 
-// A full runner says so without a CPU reason, whatever its load: the
-// client may still ask it to admit the job beside jobs preparing.
+// A full runner says so without a CPU reason, whatever its load. An
+// overflow request finds room beside jobs that only prepare, and is held
+// back for CPU there, until every token it may take is held.
 func TestFullRunnerIsNotHeldForCPU(t *testing.T) {
 	root := t.TempDir()
-	fakeLoad(t, 8, 2)
+	setLoad := fakeLoad(t, 8, 2)
 	a := protocol.Acquire{MaxCPUPressure: 1.5}
 	for i := 0; i < 4; i++ {
 		if s, _ := cpuJob(t, root, a); s == nil {
 			t.Fatalf("job %d refused", i+1)
 		}
 	}
-	fakeLoad(t, 8, 30)
+	setLoad(30)
 	if s, b := cpuJob(t, root, a); s != nil || b.CPU != nil || len(b.Holders) != 4 {
 		t.Fatalf("full runner answered %+v", b)
+	}
+	over := a
+	over.Overflow = true
+	if s, b := cpuJob(t, root, over); s != nil || b.CPU == nil {
+		t.Fatalf("overflow beside preparing jobs at load 30: %+v, want held back for CPU", b)
+	}
+	setLoad(2)
+	for i := 4; i < protocol.AdmitLimit(4); i++ {
+		if s, _ := cpuJob(t, root, over); s == nil {
+			t.Fatalf("overflow job %d refused", i+1)
+		}
+	}
+	setLoad(30)
+	if s, b := cpuJob(t, root, over); s != nil || b.CPU != nil {
+		t.Fatalf("every token held: %+v, want full, not held back for CPU", b)
 	}
 }
 
@@ -118,7 +134,7 @@ func TestFullRunnerIsNotHeldForCPU(t *testing.T) {
 func TestUnreadableLoadHoldsNothing(t *testing.T) {
 	root := t.TempDir()
 	old := loadAvg
-	loadAvg = func() (float64, bool) { return 0, false }
+	loadAvg = func() (float64, bool) { return 100, false }
 	t.Cleanup(func() { loadAvg = old })
 	for i := 0; i < 2; i++ {
 		if s, _ := cpuJob(t, root, protocol.Acquire{MaxCPUPressure: 0.001}); s == nil {
@@ -139,7 +155,7 @@ func TestWaitingJobTimesOutOnCPU(t *testing.T) {
 	out := &syncBuf{}
 	s.c = protocol.NewConn(strings.NewReader(""), out)
 	err := s.acquire(protocol.Acquire{RepoID: "r", MaxSlots: 4, MaxCPUPressure: 1.5, Wait: true, QueueMS: 300})
-	if protoCode(err) != protocol.CodeQueueTimeout || !strings.Contains(err.Error(), "max_cpu_pressure (load 30.4 on 8 vCPUs)") {
+	if protoCode(err) != protocol.CodeQueueTimeout || !strings.Contains(err.Error(), "the runner's CPUs were over max_cpu_pressure (load 30.4 on 8 vCPUs)") {
 		t.Fatalf("wait ended with %v", err)
 	}
 	in := protocol.NewConn(bytes.NewReader(sent(out)), nil)

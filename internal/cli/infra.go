@@ -362,7 +362,6 @@ func gatherStatus(ctx context.Context, rs []*config.Runner, fp *fleetPricer) []r
 				return
 			}
 			st.Helper = &hs
-			st.CPUHeld = cpuHeldBack(st.r, &hs)
 			// Asking marks the VM draining, so later asks (the pool
 			// manager's) no longer see the notice: record it here too.
 			if hs.SpotNotice != "" && st.reclaimed != nil {
@@ -508,9 +507,11 @@ func printStatus(w *os.File, sts []runnerStatus, cfg *config.Config) {
 
 // cpuHeldBack is the CPU pressure holding a VM back from new runs, as its
 // helper applies r's max_cpu_pressure (#353): it holds a job, and its
-// load per vCPU is at or above the limit. nil when it isn't held back.
+// load per vCPU is at or above the limit. nil when it isn't held back, or
+// an exclusive run holds the whole VM (that, not its CPUs, keeps new runs
+// out).
 func cpuHeldBack(r *config.Runner, h *helper.Status) *protocol.CPULoad {
-	if r == nil || h == nil {
+	if r == nil || h == nil || exclusiveHeld(h.Holders) {
 		return nil
 	}
 	held := false
@@ -627,6 +628,9 @@ func cmdStatus() *cobra.Command {
 func writeStatusJSON(w io.Writer, sts []runnerStatus) error {
 	if sts == nil {
 		sts = []runnerStatus{}
+	}
+	for i := range sts {
+		sts[i].CPUHeld = cpuHeldBack(sts[i].r, sts[i].Helper)
 	}
 	return json.NewEncoder(w).Encode(struct {
 		FormatVersion int            `json:"format_version"`

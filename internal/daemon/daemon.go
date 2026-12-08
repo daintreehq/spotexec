@@ -449,6 +449,7 @@ func healthSettings(r *config.Runner) config.Runner {
 	c.RemotePathSetup = ""
 	c.IdleTimeout, c.MaxLifetime = config.Duration{}, config.Duration{}
 	c.LaunchOrder, c.MaxPrice, c.WaitCost = "", config.Dollars{}, config.Dollars{}
+	c.MaxCPUPressure = nil
 	return c
 }
 

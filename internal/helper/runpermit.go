@@ -59,7 +59,7 @@ func (s *Session) takeRun() (canceled bool, err error) {
 				case waitMemory:
 					return false, perr(protocol.CodeQueueTimeout, "no room in the runner's memory pool to run the command within %s", q)
 				case waitCPU:
-					return false, perr(protocol.CodeQueueTimeout, "the runner's CPUs stayed over max_cpu_pressure for %s, so the command never started", q)
+					return false, perr(protocol.CodeQueueTimeout, "the command didn't start within %s: the runner's CPUs were over max_cpu_pressure", q)
 				}
 				return false, perr(protocol.CodeQueueTimeout, "no free slot to run the command within %s", q)
 			}

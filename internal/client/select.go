@@ -413,7 +413,7 @@ func Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
 					// overflow too.
 					over := out == OutBusy && !req.Base.Exclusive && busy.CPU == nil && protocol.Overflowable(busy.Holders, slotsOf(m.r))
 					if !(out == OutBusy && req.Base.Exclusive) {
-						m.pool.ObserveCtx(actx, in.ID, out, in.LaunchedAt)
+						m.pool.observeBusy(actx, in.ID, out, in.LaunchedAt, busy.CPU)
 					} else {
 						// An exclusive probe finding a partly busy instance must
 						// not hide its free slots from everyone else; it still
@@ -458,7 +458,7 @@ func Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
 					}
 				}
 			}
-			if lease := probeOverflow(actx, req, members, overflow, deadline); lease != nil {
+			if lease := probeOverflow(actx, req, members, overflow, deadline, &cpuHeld); lease != nil {
 				return accept(lease)
 			}
 		} else {
@@ -687,7 +687,7 @@ func Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
 // beside them (protocol.Acquire.Overflow) and wait there for a free slot
 // to run the command, which beats queueing or launching a VM. Static
 // runners are listed with no candidates.
-func probeOverflow(ctx context.Context, req AcquireRequest, members []*member, over map[*member][]candidate, deadline time.Time) *Lease {
+func probeOverflow(ctx context.Context, req AcquireRequest, members []*member, over map[*member][]candidate, deadline time.Time, cpuHeld *cpuHolds) *Lease {
 	if len(over) == 0 || req.Base.Exclusive {
 		return nil
 	}
@@ -701,20 +701,25 @@ func probeOverflow(ctx context.Context, req AcquireRequest, members []*member, o
 			return nil
 		}
 		if m.pool == nil {
-			if lease, _, _ := m.probeStatic(ctx, req); lease != nil {
+			lease, busy, _ := m.probeStatic(ctx, req)
+			if lease != nil {
 				return lease
 			}
+			cpuHeld.saw(m.r.Name, busy.CPU)
 			continue
 		}
 		for _, c := range cands {
 			if ctx.Err() != nil {
 				return nil
 			}
-			lease, _, out := m.probeInstance(ctx, req, c, deadline)
+			lease, busy, out := m.probeInstance(ctx, req, c, deadline)
 			if out == OutUnreachable && (ctx.Err() != nil || !time.Now().Before(deadline)) {
 				out = outSkipped // a cancelled probe proves nothing about the VM
 			}
-			m.pool.ObserveCtx(ctx, c.Instance.ID, out, c.Instance.LaunchedAt)
+			m.pool.observeBusy(ctx, c.Instance.ID, out, c.Instance.LaunchedAt, busy.CPU)
+			if out == OutBusy {
+				cpuHeld.saw(c.Instance.ID, busy.CPU)
+			}
 			if lease != nil {
 				return lease
 			}
@@ -1162,6 +1167,19 @@ func (c cpuHolds) String() string {
 // helper's own verdict.
 var queueGrace = time.Minute
 
+// acquireMsg is the acquire tryAcquire sends for req to a runner of r.
+func acquireMsg(req AcquireRequest, r *config.Runner, wait bool) protocol.Acquire {
+	a := req.Base
+	a.MaxSlots = r.MaxSlots
+	a.MaxCPUPressure = r.CPUPressureLimit()
+	a.Wait = wait
+	a.QueueMS = req.QueueTimeout.Milliseconds()
+	a.PreferSlot = req.PreferSlot
+	a.OnlySlot = req.OnlySlot
+	a.SpotWatch = r.Ephemeral()
+	return a
+}
+
 // tryAcquire asks the helper on t for a slot. A runner that has none for
 // it answers Busy: its holders, and, when it had room but its CPUs were
 // over the runner's max_cpu_pressure, the load that held the job back.
@@ -1172,14 +1190,7 @@ func tryAcquire(ctx context.Context, req AcquireRequest, r *config.Runner, p pro
 		return nil, protocol.Busy{}, err
 	}
 	connectMS := time.Since(start).Milliseconds()
-	a := req.Base
-	a.MaxSlots = r.MaxSlots
-	a.MaxCPUPressure = r.CPUPressureLimit()
-	a.Wait = wait
-	a.QueueMS = req.QueueTimeout.Milliseconds()
-	a.PreferSlot = req.PreferSlot
-	a.OnlySlot = req.OnlySlot
-	a.SpotWatch = r.Ephemeral()
+	a := acquireMsg(req, r, wait)
 	if req.onSend != nil {
 		if err := req.onSend(); err != nil {
 			if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {

@@ -26,8 +26,7 @@ func cpuHelpers(t *testing.T, answer func(host string, a protocol.Acquire) (*Lea
 				return nil, protocol.Busy{}, err
 			}
 		}
-		a := req.Base
-		a.MaxSlots, a.MaxCPUPressure = r.MaxSlots, r.CPUPressureLimit() // as tryAcquire sends them
+		a := acquireMsg(req, r, false) // what tryAcquire sends
 		mu.Lock()
 		asked[tg.Host] = append(asked[tg.Host], a)
 		mu.Unlock()
@@ -80,7 +79,7 @@ func TestCPUHeldVMIsSkipped(t *testing.T) {
 // demand: the fleet scales out, and the queue line says why it waits.
 func TestCPUHeldVMScalesOut(t *testing.T) {
 	pool, fleets := fakeFleetsOf(t, map[string][]string{"healthy": {"b1"}}, 2)
-	cpuHelpers(t, func(host string, a protocol.Acquire) (*Lease, protocol.Busy) {
+	asked := cpuHelpers(t, func(host string, a protocol.Acquire) (*Lease, protocol.Busy) {
 		if host == "b1" {
 			return nil, protocol.Busy{Holders: preparingVM, CPU: hotCPU}
 		}
@@ -98,4 +97,93 @@ func TestCPUHeldVMScalesOut(t *testing.T) {
 	if ev := rep.event("queued"); ev == nil || ev["cpu"] != "waiting for CPU: i-b1 load 30.4 on 8 vCPUs" {
 		t.Fatalf("queued event %v", ev)
 	}
+	for _, a := range asked("b1") {
+		if a.Overflow {
+			t.Fatal("b1, held back for CPU, was asked for overflow")
+		}
+	}
+}
+
+// The acquire sent carries the runner's max_cpu_pressure: the default when
+// unset, 0 when the runner turns the gate off.
+func TestAcquireCarriesCPULimit(t *testing.T) {
+	if a := acquireMsg(AcquireRequest{}, &config.Runner{MaxSlots: 4}, false); a.MaxCPUPressure != 1.5 || a.MaxSlots != 4 {
+		t.Fatalf("default: %+v", a)
+	}
+	off := 0.0
+	if a := acquireMsg(AcquireRequest{}, &config.Runner{MaxCPUPressure: &off}, false); a.MaxCPUPressure != 0 {
+		t.Fatalf("off: %+v", a)
+	}
+}
+
+// Slots predicted to free on a VM held back for CPU don't hold a launch
+// back: a freed slot there takes no job while the load stays up. A caller
+// whose own max_cpu_pressure the load doesn't reach still waits for them.
+func TestCPUHeldVMHoldsNoLaunch(t *testing.T) {
+	now := time.Now()
+	ctx := context.Background()
+	for _, c := range []struct {
+		name   string
+		waited time.Duration
+		ends   []time.Time
+	}{
+		{"predicted releases", time.Second, []time.Time{now.Add(10 * time.Second), now.Add(20 * time.Second)}},
+		{"brief wait", 8 * time.Second, []time.Time{{}, {}}},
+	} {
+		p := fullFleet(t, 1, c.waited, c.ends...)
+		if d, _ := p.Plan(ctx, 0); !d.Held {
+			t.Fatalf("%s: %+v, want held before the CPU hold is seen", c.name, d)
+		}
+		p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotCPU)
+		if d, err := p.Plan(ctx, 0); err != nil || !d.Launch || d.Held {
+			t.Fatalf("%s: %+v %v, want a launch", c.name, d, err)
+		}
+	}
+	p := fullFleet(t, 1, time.Second, now.Add(10*time.Second), now.Add(20*time.Second))
+	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotCPU)
+	loose := 5.0
+	p.R.MaxCPUPressure = &loose
+	if d, _ := p.Plan(ctx, 0); !d.Held {
+		t.Fatalf("a CPU hold below the caller's own limit: %+v, want held", d)
+	}
+}
+
+// A CPU hold's busy hint hides the VM only from jobs it holds back: a
+// project that turns max_cpu_pressure off (or sets it higher) still finds
+// it, while a full VM's hint hides it from every job.
+func TestCPUHintHidesVMOnlyFromHeldJobs(t *testing.T) {
+	ctx := context.Background()
+	p, _ := schedPool(t, 1, 4)
+	p.loaded(t, func(st *poolState) { allReady(st, time.Now()) })
+	off := 0.0
+	visible := func(limit *float64) (cands, ranked int) {
+		t.Helper()
+		p.R.MaxCPUPressure = limit
+		ins, _, err := p.Candidates(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rs, _, _, err := p.Rank(ctx, nil, claim{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(ins), len(rs)
+	}
+	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, hotCPU)
+	if c, r := visible(nil); c != 0 || r != 0 {
+		t.Fatalf("held back at the default limit, yet offered: candidates %d, ranked %d", c, r)
+	}
+	if c, r := visible(&off); c != 1 || r != 1 {
+		t.Fatalf("gate off: candidates %d, ranked %d, want the VM", c, r)
+	}
+	p.observeBusy(ctx, "i-0", OutBusy, time.Time{}, nil) // full
+	if c, r := visible(&off); c != 0 || r != 0 {
+		t.Fatalf("a full VM offered with the gate off: candidates %d, ranked %d", c, r)
+	}
+	p.observeBusy(ctx, "i-0", OutAcquired, time.Time{}, nil)
+	p.loaded(t, func(st *poolState) {
+		if n := st.Notes["i-0"]; n.cpuHeld(&config.Runner{}, time.Now()) {
+			t.Fatal("still held back for CPU after it took a job")
+		}
+	})
 }

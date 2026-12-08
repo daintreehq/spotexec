@@ -46,4 +46,11 @@ func TestCPUFieldsAbsentFromOlderPeers(t *testing.T) {
 	if string(out) != `{"holders":[]}` {
 		t.Fatalf("a busy reply without a CPU hold: %s", out)
 	}
+	out, _ = json.Marshal(Busy{Holders: []Holder{}, CPU: &CPULoad{Load1: 30.4, CPUs: 8, Limit: 1.5}})
+	if string(out) != `{"holders":[],"cpu":{"load1":30.4,"cpus":8,"limit":1.5}}` {
+		t.Fatalf("a busy reply with a CPU hold: %s", out)
+	}
+	if !CPUOver(6, 4, 1.5) || CPUOver(5.9, 4, 1.5) {
+		t.Fatal("load per vCPU on 4 vCPUs")
+	}
 }

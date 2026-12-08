@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -386,7 +388,31 @@ func TestStatusMarksCPUHeldVM(t *testing.T) {
 	if strings.Count(out, "held back for CPU") != 1 {
 		t.Fatalf("more than one VM explained as held back:\n%s", out)
 	}
-	if c := cpuHeldBack(rows[0].r, rows[0].Helper); c == nil || c.Load1 != 30.4 || c.CPUs != 8 || c.Limit != 1.5 {
-		t.Fatalf("cpu_held %+v", c)
+	var js bytes.Buffer
+	if err := writeStatusJSON(&js, rows); err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Runners []struct {
+			Name    string            `json:"name"`
+			CPUHeld *protocol.CPULoad `json:"cpu_held"`
+		} `json:"runners"`
+	}
+	if err := json.Unmarshal(js.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range doc.Runners {
+		if c := r.CPUHeld; (c != nil) != (i == 0) || (c != nil && (c.Load1 != 30.4 || c.CPUs != 8 || c.Limit != 1.5)) {
+			t.Fatalf("%s: cpu_held %+v", r.Name, c)
+		}
+	}
+	// Holders without a record (a status probe testing tokens) hold no
+	// job, and an exclusive run keeps new runs out whatever the load.
+	probes := &helper.Status{CPUs: 8, Load1: 30.4, Holders: []protocol.Holder{{Token: 1}}}
+	exclusive := &helper.Status{CPUs: 8, Load1: 30.4, Holders: []protocol.Holder{{Token: 1, HelperPID: 7}, {Token: 2, HelperPID: 7}}}
+	for _, h := range []*helper.Status{probes, exclusive} {
+		if c := cpuHeldBack(&config.Runner{}, h); c != nil {
+			t.Fatalf("holders %+v: held back for CPU", h.Holders)
+		}
 	}
 }
