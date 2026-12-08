@@ -136,3 +136,21 @@ func TestCleanLines(t *testing.T) {
 		t.Fatalf("CleanLines = %q, want %q", got, want)
 	}
 }
+
+// A command starting ends the phase before it: its own output says it's
+// running, so the last phase (a sync that took a while) must not be repeated
+// by the heartbeat while it runs.
+func TestPlainReporterRunningEndsPhase(t *testing.T) {
+	old := plainDelay
+	plainDelay = 30 * time.Millisecond
+	defer func() { plainDelay = old }()
+	var w syncBuf
+	p := &plainReporter{w: &w}
+	p.Status("aws#1 · synced 1 files (309 B) in 328ms")
+	p.Status("aws#1 · running pnpm test")
+	time.Sleep(100 * time.Millisecond)
+	p.Done("1.0s on aws#1 · exit 0", true)
+	if got := w.String(); got != "sx: 1.0s on aws#1 · exit 0\n" {
+		t.Fatalf("got %q", got)
+	}
+}

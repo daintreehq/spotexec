@@ -470,7 +470,11 @@ func (p *plainReporter) Event(name string, fields map[string]any) {
 func (p *plainReporter) Status(format string, args ...any) {
 	line := fmt.Sprintf(format, args...)
 	if strings.Contains(line, " · running ") {
-		return // the command's own output says it's running
+		// The command's own output says it's running: end the phase
+		// before it, or the heartbeat repeats it (a sync's "synced 3
+		// files in 2.1s") every 30s while the command runs.
+		p.Clear()
+		return
 	}
 	key, _, _ := strings.Cut(line, DetailSep)
 	key = digits.ReplaceAllString(key, "#")
