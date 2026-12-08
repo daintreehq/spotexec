@@ -28,6 +28,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/daintreehq/spotexec/internal/config"
+	"github.com/daintreehq/spotexec/internal/cpuenv"
 	"github.com/daintreehq/spotexec/internal/depskey"
 	"github.com/daintreehq/spotexec/internal/manifest"
 	"github.com/daintreehq/spotexec/internal/protocol"
@@ -1065,6 +1066,7 @@ func runOnce(ctx context.Context, cfg *config.Config, ws *Workspace, o Options, 
 	}
 
 	// 5. Execute.
+	share := cpuShare(sess.Hello.CPUs, lease.Acq.MaxSlots, o.Exclusive)
 	env := map[string]string{
 		"SPOTEXEC":           "1",
 		"SPOTEXEC_SLOT":      fmt.Sprint(lease.Acq.Token),
@@ -1075,7 +1077,7 @@ func runOnce(ctx context.Context, cfg *config.Config, ws *Workspace, o Options, 
 		"SPOTEXEC_WORKSPACE": remoteWS,
 		// CPUs this job may use: its fair share of the machine, or all of
 		// it for --exclusive. Use it for test-runner worker counts.
-		"SPOTEXEC_CPUS":        fmt.Sprint(cpuShare(sess.Hello.CPUs, lease.Acq.MaxSlots, o.Exclusive)),
+		"SPOTEXEC_CPUS":        fmt.Sprint(share),
 		"SPOTEXEC_SLOTS":       fmt.Sprint(lease.Acq.MaxSlots),
 		"COMPOSE_PROJECT_NAME": fmt.Sprintf("sx_%s_s%02d", strings.ToLower(strings.ReplaceAll(ws.RepoName, ".", "_")), lease.Acq.Token),
 		"CI":                   "true",
@@ -1084,17 +1086,7 @@ func runOnce(ctx context.Context, cfg *config.Config, ws *Workspace, o Options, 
 		env["FORCE_COLOR"] = "1"
 		env["CLICOLOR_FORCE"] = "1"
 	}
-	for _, k := range p.EnvAllow {
-		if v, ok := os.LookupEnv(k); ok {
-			env[k] = v
-		}
-	}
-	for k, v := range p.Env {
-		env[k] = v
-	}
-	for k, v := range o.Env {
-		env[k] = v
-	}
+	layerEnv(env, p, o, share, sess.Hello.CPUs)
 	skip := manifest.SnapshotSkip(p.Deps.CacheDirs)
 	ex := protocol.Exec{
 		Shell: o.Command, Cwd: ws.Cwd, Env: env, Setup: r.RemotePathSetup,
@@ -1894,6 +1886,7 @@ func runDeps(ctx context.Context, s *transport.Session, p *config.Project, r *co
 	req := protocol.Deps{
 		Lockfiles: lockfiles, Install: p.Deps.Install, CacheDirs: p.Deps.CacheDirs, Hydrate: p.Deps.Hydrate,
 		Setup: r.RemotePathSetup, Env: env, TimeoutMS: p.Deps.Timeout.Milliseconds(),
+		CPUEnv:    p.CPUEnv,
 		Toolchain: toolchainFor(r, crun),
 		Container: crun,
 		ImageID:   imageID,
@@ -2372,6 +2365,28 @@ func oomMessage(limitMB int64) string {
 		return "the command ran out of memory: the kernel killed a process in its container, which either reached a memory limit set in container.options (its own, or its --cgroup-parent's) or used up the memory of the whole VM. Raise that limit, use a larger instance type, or make it use less"
 	}
 	return fmt.Sprintf("the command ran out of memory: the jobs sharing the runner reached the memory set aside for them (%.1f GiB), and the kernel killed the largest process, in this command's container. Use --exclusive to have the whole VM, fewer max_slots, or make it use less", float64(limitMB)/1024)
+}
+
+// layerEnv adds to a command's built-in env what the project and the run
+// set over it: the forwarded env_allow variables, then [env], then the
+// run's own (a shard's number), each winning over the last. With cpu_env,
+// the worker-count variables none of them set follow the job's share of
+// the host's cpus.
+func layerEnv(env map[string]string, p *config.Project, o Options, share, cpus int) {
+	for _, k := range p.EnvAllow {
+		if v, ok := os.LookupEnv(k); ok {
+			env[k] = v
+		}
+	}
+	for k, v := range p.Env {
+		env[k] = v
+	}
+	for k, v := range o.Env {
+		env[k] = v
+	}
+	if p.CPUEnv {
+		cpuenv.Fill(env, share, cpus, nil)
+	}
 }
 
 // cpuShare is the number of CPUs one job should use on a host.

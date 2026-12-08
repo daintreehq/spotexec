@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/daintreehq/spotexec/internal/client"
+	"github.com/daintreehq/spotexec/internal/cpuenv"
 	"github.com/daintreehq/spotexec/internal/tailbuf"
 	"github.com/daintreehq/spotexec/internal/ui"
 )
@@ -90,8 +91,21 @@ func runLocal(ctx context.Context, intr <-chan struct{}, l *loaded, o client.Opt
 // hold here.
 func localEnv(l *loaded, o client.Options, slot, slots int) []string {
 	slots = max(slots, 1)
-	env := append(os.Environ(), "CI=true", "SPOTEXEC_CPUS="+strconv.Itoa(max(runtime.NumCPU()/slots, 1)), "SPOTEXEC_SLOTS="+strconv.Itoa(slots),
+	share := max(runtime.NumCPU()/slots, 1)
+	env := append(os.Environ(), "CI=true", "SPOTEXEC_CPUS="+strconv.Itoa(share), "SPOTEXEC_SLOTS="+strconv.Itoa(slots),
 		"SPOTEXEC_SLOT="+strconv.Itoa(slot), "SPOTEXEC_PORT_BASE="+strconv.Itoa(20000+slot*1000))
+	if l.cfg.Project.CPUEnv {
+		// Each of the parts running here at once gets its share, for the
+		// variables this shell doesn't set; [env] and the run's own, added
+		// after, still win.
+		vars := map[string]string{}
+		cpuenv.Fill(vars, share, runtime.NumCPU(), func(k string) bool { _, ok := os.LookupEnv(k); return ok })
+		for _, k := range cpuenv.Vars {
+			if v, ok := vars[k]; ok {
+				env = append(env, k+"="+v)
+			}
+		}
+	}
 	for k, v := range l.cfg.Project.Env {
 		env = append(env, k+"="+v)
 	}

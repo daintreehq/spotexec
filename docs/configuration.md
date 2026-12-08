@@ -148,6 +148,7 @@ grace_period = "5s"            # SIGTERM → SIGKILL delay on timeout or Ctrl-C
 queue_timeout = "10m"          # how long to wait for a free slot; size it for the longest task a run may queue behind
 env_allow = ["NODE_OPTIONS"]   # local env vars forwarded (nothing else is)
 env = { TZ = "UTC" }           # set on the runner for every command
+cpu_env = true                 # worker-count variables (OMP_NUM_THREADS for GNU nproc, GOMAXPROCS, Vitest 4...) follow a shared job's CPU share
 pool = ["aws"]                 # overrides default_pool for this repo
 
 [sync]

@@ -43,6 +43,10 @@ if spotexec supported >/dev/null; then sx pnpm test; else pnpm test; fi
 
 `-C DIR` checks another directory. When it says `false`, the reason goes to stderr as one `spotexec:` line, so a broken config doesn't silently send every command to a local run; `-q` (`--quiet`) leaves it out. `spotexec doctor`, run from that directory, checks the config and runners in full.
 
+## Worker counts
+
+A command on a shared VM sees every CPU through `nproc` and Node's `os.availableParallelism()`, while its share is `$SPOTEXEC_CPUS`. An agent running tests through `sx` should pass the share on (`vitest run --maxWorkers=$SPOTEXEC_CPUS`, `jest --maxWorkers=$SPOTEXEC_CPUS`, `go test -p $SPOTEXEC_CPUS`), or the project can set `cpu_env = true` so GNU `nproc`, Go, Cargo, pytest-xdist and Vitest 4 default to the share without changes to each command (see [tuning](tuning.md#size-worker-pools-with-spotexec_cpus)). `sx --exclusive` gives one run the whole VM.
+
 ## Same machine, next command
 
 Each `sx` may land on a different VM. When an agent needs the machine it just used (it installed a package there), it adds `-s` (`--same-slot`): `sx -s pnpm test`. To look at files a failed run left in the slot without syncing (a synced run removes files that weren't written back), use `sx -s --sync none 'cat out.log'` or `spotexec exec`. See [coming back to the same machine](running.md#coming-back-to-the-same-machine). The `AGENTS.md` snippet from `hook install --codex` tells agents this.
