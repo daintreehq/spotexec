@@ -169,7 +169,7 @@ func findMove(ctx context.Context, req AcquireRequest, from *Lease) *Lease {
 		if out == OutUnreachable && ctx.Err() != nil {
 			out = outSkipped // a cancelled probe proves nothing about the VM
 		}
-		m.pool.observeBusy(context.Background(), c.Instance.ID, out, c.Instance.LaunchedAt, busy)
+		m.pool.observeBusy(context.Background(), c.Instance.ID, out, c.Instance.LaunchedAt, busy.CPU)
 		if lease != nil {
 			return lease
 		}

@@ -339,18 +339,6 @@ func (s *schedState) held(r *config.Runner, id string) (firm, uncertain int) {
 	return firm, uncertain
 }
 
-// jobsOn counts the jobs this machine holds on VM id, by its ledger (the
-// attempts held counts as firm).
-func (s *schedState) jobsOn(id string) int {
-	n := 0
-	for _, a := range s.Attempts {
-		if a.VM == id && a.live() && a.State != attUncertain {
-			n++
-		}
-	}
-	return n
-}
-
 // inflight reports whether a VM has an acquire not yet answered.
 func (s *schedState) inflight(id string) bool {
 	for _, a := range s.Attempts {

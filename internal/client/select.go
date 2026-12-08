@@ -413,7 +413,7 @@ func Acquire(ctx context.Context, req AcquireRequest) (*Lease, error) {
 					// overflow too.
 					over := out == OutBusy && !req.Base.Exclusive && busy.CPU == nil && protocol.Overflowable(busy.Holders, slotsOf(m.r))
 					if !(out == OutBusy && req.Base.Exclusive) {
-						m.pool.observeBusy(actx, in.ID, out, in.LaunchedAt, busy)
+						m.pool.observeBusy(actx, in.ID, out, in.LaunchedAt, busy.CPU)
 					} else {
 						// An exclusive probe finding a partly busy instance must
 						// not hide its free slots from everyone else; it still
@@ -716,7 +716,7 @@ func probeOverflow(ctx context.Context, req AcquireRequest, members []*member, o
 			if out == OutUnreachable && (ctx.Err() != nil || !time.Now().Before(deadline)) {
 				out = outSkipped // a cancelled probe proves nothing about the VM
 			}
-			m.pool.observeBusy(ctx, c.Instance.ID, out, c.Instance.LaunchedAt, busy)
+			m.pool.observeBusy(ctx, c.Instance.ID, out, c.Instance.LaunchedAt, busy.CPU)
 			if out == OutBusy {
 				cpuHeld.saw(c.Instance.ID, busy.CPU)
 			}
