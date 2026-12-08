@@ -214,14 +214,16 @@ func (r *recorder) reporter(rep ui.Reporter) ui.Reporter {
 // so identical runs match.
 func recordArgs(args []string) (kept []string, n int, sum string) {
 	h := sha256.New()
-	valid := true
+	valid, size := true, 0
 	for _, a := range args {
 		h.Write([]byte(a))
 		h.Write([]byte{0})
 		valid = valid && utf8.ValidString(a)
+		size += len(a) + 2 // quoted, at the least
 	}
 	sum = hex.EncodeToString(h.Sum(nil))
-	if len(args) == 0 || !valid {
+	// A list that can't fit isn't encoded: it could be megabytes.
+	if len(args) == 0 || !valid || size > recordArgsMax {
 		return nil, len(args), sum
 	}
 	// As save indents it, a field of the record.

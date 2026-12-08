@@ -256,14 +256,14 @@ func TestRecordKeepsTaskArguments(t *testing.T) {
 			t.Fatal(err)
 		}
 		sums := map[string]string{}
-		var labels, lines []string
+		all := sha256.New()
 		for _, pt := range taskParts(l.cfg.Project, name, args) {
 			line := pt.spec(l).command
 			sum := sha256.Sum256([]byte(line))
 			sums[pt.label] = hex.EncodeToString(sum[:])
-			labels, lines = append(labels, pt.label), append(lines, line)
+			fmt.Fprintf(all, "%d:%s%d:%s", len(pt.label), pt.label, len(line), line)
 		}
-		return sums, commandsSum(labels, lines)
+		return sums, hex.EncodeToString(all.Sum(nil))
 	}
 	check := func(r runRecord, name string, args []string) {
 		t.Helper()
@@ -322,7 +322,15 @@ func TestRecordKeepsTaskArguments(t *testing.T) {
 	} else {
 		check(r, "p", []string{"a b", "c\nd"})
 	}
-	if r, _ := sx("--", "true", "x"); r.Task != "" || !reflect.DeepEqual(r.Args, []string{"true", "x"}) || r.ArgsCount != 2 || len(r.CommandsSHA256) != 64 || r.Parts[0].CommandSHA256 == "" {
+	l, err := load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := buildCommand(l.ws, []string{"true", "x"})
+	lineSum := sha256.Sum256([]byte(line))
+	allSum := sha256.Sum256([]byte(fmt.Sprintf("0:%d:%s", len(line), line)))
+	if r, _ := sx("--", "true", "x"); r.Task != "" || !reflect.DeepEqual(r.Args, []string{"true", "x"}) || r.ArgsCount != 2 ||
+		r.CommandsSHA256 != hex.EncodeToString(allSum[:]) || r.Parts[0].CommandSHA256 != hex.EncodeToString(lineSum[:]) {
 		t.Errorf("command: %+v", r)
 	}
 	if r, _ := run("spotexec", "run", "-C", dir, "--queue-timeout", "5s", "--", "true", "y"); !reflect.DeepEqual(r.Args, []string{"true", "y"}) || r.ArgsSHA256 != argsSum([]string{"true", "y"}) {
@@ -334,8 +342,10 @@ func TestRecordKeepsTaskArguments(t *testing.T) {
 		if r.ArgsSHA256 != argsSum(nil) || !strings.Contains(raw, `"args_count": 0,`) || strings.Contains(raw, `"args":`) {
 			t.Errorf("%v: %s", c, raw)
 		}
-		if hashed := strings.Contains(raw, "command_sha256") && strings.Contains(raw, "commands_sha256"); hashed != (c[0] == "sx") {
-			t.Errorf("%v: command hashes %v:\n%s", c, hashed, raw)
+		for _, f := range []string{`"command_sha256":`, `"commands_sha256":`} {
+			if strings.Contains(raw, f) != (c[0] == "sx") {
+				t.Errorf("%v: %s wrongly there or missing:\n%s", c, f, raw)
+			}
 		}
 	}
 }
@@ -361,6 +371,7 @@ func TestRecordArgsBounds(t *testing.T) {
 		{"escaped, fits", long((recordArgsMax-12)/2, `"`), true},
 		{"escaped, over", long((recordArgsMax-12)/2+1, `"`), false},
 		{"many", many, false},
+		{"huge", long(4<<20, "<"), false},
 		{"not UTF-8", []string{"ok", "caf\xe9.ts"}, false},
 	} {
 		kept, n, sum := recordArgs(c.args)
@@ -376,7 +387,7 @@ func TestRecordArgsBounds(t *testing.T) {
 		if c.kept && len(b) < recordArgsMax && len(c.args[0]) > 1000 {
 			t.Errorf("%s: record is %d bytes, smaller than its list", c.name, len(b))
 		}
-		if r.rec.ArgsCount != len(c.args) || (r.rec.Args != nil) != c.kept {
+		if r.rec.ArgsCount != len(c.args) || r.rec.ArgsSHA256 != argsSum(c.args) || (r.rec.Args != nil) != c.kept {
 			t.Errorf("%s: record has %d of %d", c.name, len(r.rec.Args), r.rec.ArgsCount)
 		}
 	}
@@ -445,6 +456,9 @@ func TestRecorderLaunchesAndOutcome(t *testing.T) {
 	pt := got.Parts[0]
 	if pt.Runner != "aws" || pt.Slot != 3 || pt.InstanceID != "i-0" || pt.Region != "ap-south-1" || pt.Zone != "ap-south-1a" || pt.InstanceType != "c7i.xlarge" {
 		t.Errorf("where: %+v", pt)
+	}
+	if sum := sha256.Sum256([]byte("go test ./x")); pt.CommandSHA256 != hex.EncodeToString(sum[:]) {
+		t.Errorf("command_sha256 %q", pt.CommandSHA256)
 	}
 	if pt.PhasesMS[client.PhaseQueued] != 2000 || pt.PhasesMS[client.PhaseCommand] != 1500 || pt.Attempts != 1 {
 		t.Errorf("phases %v attempts %d", pt.PhasesMS, pt.Attempts)
