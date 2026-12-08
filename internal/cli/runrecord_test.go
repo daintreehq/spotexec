@@ -1,11 +1,14 @@
 package cli
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -198,6 +201,130 @@ func TestParallelTaskLeavesOneRecord(t *testing.T) {
 	}
 }
 
+// argsSum is a record's args_sha256 for args, as a shell gets it with
+// printf '%s\0' "$@" | shasum -a 256.
+func argsSum(args []string) string {
+	var b strings.Builder
+	for _, a := range args {
+		b.WriteString(a + "\x00")
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+// A long list of arguments survives in the record in full, however much of
+// the command a person is shown (#355).
+func TestRecordKeepsTaskArguments(t *testing.T) {
+	task := func(run string) string {
+		return fmt.Sprintf("[tasks.t]\nrun = %q\nshards = 2\n[tasks.p]\nrun = \"true\"\n", run)
+	}
+	dir := project(t, task("go test"))
+	cfg := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfg, []byte("version = 1\n[runners.a]\ntype = \"ssh\"\nhosts = [\"nobody@127.0.0.1\"]\nssh_options = [\"Port=1\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SPOTEXEC_CONFIG", cfg)
+	t.Setenv("HOME", t.TempDir())
+	var files []string
+	for i := 0; i < 80; i++ {
+		files = append(files, fmt.Sprintf("tests/unit/some-feature-%02d.test.ts", i))
+	}
+	files = append(files, "", "has space.ts", "tests/unit/zz-the-last-one.test.ts")
+	run := func(args ...string) runRecord {
+		t.Helper()
+		state := t.TempDir()
+		t.Setenv("SPOTEXEC_STATE_DIR", state)
+		if code, stderr := runMain(t, "sx", append([]string{"-C", dir, "--queue-timeout", "5s"}, args...)...); code != client.ExitInfra {
+			t.Fatalf("exit %d, stderr %q", code, stderr)
+		}
+		recs, _ := records(t, state)
+		if len(recs) != 1 {
+			t.Fatalf("%d records, want 1", len(recs))
+		}
+		return recs[0]
+	}
+
+	r := run(append([]string{"t"}, files...)...)
+	if r.Task != "t" || !reflect.DeepEqual(r.Args, files) || r.ArgsCount != len(files) || r.ArgsSHA256 != argsSum(files) {
+		t.Fatalf("task %q, %d args (count %d), sum %s", r.Task, len(r.Args), r.ArgsCount, r.ArgsSHA256)
+	}
+	if len(r.Parts) != 2 {
+		t.Fatalf("parts: %+v", r.Parts)
+	}
+	for _, p := range r.Parts {
+		if len(p.Command) > recordTextMax || !strings.HasSuffix(p.Command, "…") || len(p.CommandSHA256) != 64 {
+			t.Errorf("part %s: command %d bytes, sum %q", p.Name, len(p.Command), p.CommandSHA256)
+		}
+	}
+	if len(r.CommandsSHA256) != 64 {
+		t.Errorf("commands_sha256 %q", r.CommandsSHA256)
+	}
+
+	// The same arguments to a task whose command changed: the arguments
+	// match, the commands don't.
+	if err := os.WriteFile(filepath.Join(dir, ".spotexec.toml"), []byte(task("go test -race")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r2 := run(append([]string{"t"}, files...)...)
+	if r2.ArgsSHA256 != r.ArgsSHA256 || r2.ArgsCount != r.ArgsCount || r2.CommandsSHA256 == r.CommandsSHA256 || r2.CommandsSHA256 == "" {
+		t.Errorf("same arguments, sums %s and %s, commands %s and %s", r.ArgsSHA256, r2.ArgsSHA256, r.CommandsSHA256, r2.CommandsSHA256)
+	}
+	sums := map[string]bool{r.Parts[0].CommandSHA256: true, r.Parts[1].CommandSHA256: true}
+	for _, p := range r2.Parts {
+		if sums[p.CommandSHA256] {
+			t.Errorf("part %s: a changed command kept its sum", p.Name)
+		}
+	}
+
+	// A plain task names itself; a command's arguments are the command.
+	if r := run("p", "a b", "c"); r.Task != "p" || !reflect.DeepEqual(r.Args, []string{"a b", "c"}) || len(r.Parts) != 1 || r.Parts[0].CommandSHA256 == "" {
+		t.Errorf("plain task: %+v", r)
+	}
+	if r := run("--", "true", "x"); r.Task != "" || !reflect.DeepEqual(r.Args, []string{"true", "x"}) || r.ArgsCount != 2 {
+		t.Errorf("command: %+v", r)
+	}
+	if r := run("p"); r.Args != nil || r.ArgsCount != 0 || r.ArgsSHA256 != argsSum(nil) {
+		t.Errorf("no arguments: %+v", r)
+	}
+}
+
+func TestRecordArgsBounds(t *testing.T) {
+	big := make([]string, 4000)
+	for i := range big {
+		big[i] = fmt.Sprintf("tests/unit/file-%04d.test.ts", i) // ~120 KB
+	}
+	bad := []string{"ok", "caf\xe9.ts"}
+	for _, c := range []struct {
+		name string
+		args []string
+		kept bool
+	}{
+		{"none", nil, false},
+		{"some", []string{"a", "", "b c"}, true},
+		{"too many", big, false},
+		{"just fits", big[:1500], true},
+		{"not UTF-8", bad, false},
+	} {
+		kept, n, sum := recordArgs(c.args)
+		if n != len(c.args) || sum != argsSum(c.args) || (kept != nil) != c.kept || (c.kept && !reflect.DeepEqual(kept, c.args)) {
+			t.Errorf("%s: kept %d, count %d, sum %s", c.name, len(kept), n, sum)
+		}
+	}
+	// Labels and lines can't run together, and a sync has no command.
+	if commandsSum([]string{"a"}, []string{"bc"}) == commandsSum([]string{"ab"}, []string{"c"}) || commandsSum([]string{""}, []string{""}) != "" {
+		t.Error("commandsSum")
+	}
+	// What the record holds stays within its budget.
+	r := newRecorder(nil, "t", big[:1500])
+	b, err := json.MarshalIndent(&r.rec, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) > recordArgsMax+1024 {
+		t.Errorf("record is %d bytes", len(b))
+	}
+}
+
 // fixedClock steps a second each call.
 func fixedClock() func() time.Time {
 	t := time.Date(2026, 11, 16, 10, 0, 0, 0, time.UTC)
@@ -207,10 +334,10 @@ func fixedClock() func() time.Time {
 func TestRecorderLaunchesAndOutcome(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("SPOTEXEC_STATE_DIR", state)
-	r := newRecorder(&client.Workspace{Root: "/w", Cwd: "sub"}, "")
+	r := newRecorder(&client.Workspace{Root: "/w", Cwd: "sub"}, "", nil)
 	r.now = fixedClock()
 	base, _ := ui.New(ui.ModeQuiet, os.Stderr, "")
-	p, rep := r.part(base, "", "go test ./x")
+	p, rep := r.part(base, "", "go test ./x", "go test ./x")
 	rep.Event("scale_out", map[string]any{"runner": "aws", "launch_id": "L1", "demand": 3, "instances": 2})
 	rep.Event("provision", map[string]any{"runner": "aws", "launch_id": "L1", "message": "skipping c7i.large in ap-south-1a: InsufficientInstanceCapacity"})
 	rep.Event("instance_launched", map[string]any{"runner": "aws", "launch_id": "L1", "instance_id": "i-1", "region": "ap-south-1", "zone": "ap-south-1b", "type": "c7i.large",
@@ -271,9 +398,9 @@ func TestRecorderLaunchesAndOutcome(t *testing.T) {
 func TestRecorderBounds(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("SPOTEXEC_STATE_DIR", state)
-	r := newRecorder(nil, "")
+	r := newRecorder(nil, "", nil)
 	base, _ := ui.New(ui.ModeQuiet, os.Stderr, "")
-	p, rep := r.part(base, "", strings.Repeat("x", 5000))
+	p, rep := r.part(base, "", strings.Repeat("x", 5000), strings.Repeat("x", 5000))
 	for i := 0; i < recordWarnMax+5; i++ {
 		rep.Warn("W", "%s", strings.Repeat("é", 2000))
 	}
@@ -371,9 +498,9 @@ func TestUnwritableRecordDirIsSilent(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("SPOTEXEC_STATE_DIR", state)
-	r := newRecorder(nil, "")
+	r := newRecorder(nil, "", nil)
 	base, _ := ui.New(ui.ModeQuiet, os.Stderr, "")
-	p, _ := r.part(base, "", "true")
+	p, _ := r.part(base, "", "true", "true")
 	r.end(p, client.Result{}, nil, 0, partPassed, false)
 	r.finish(0)
 	r.settle()
@@ -395,10 +522,10 @@ func (c *captureWarn) Warn(code, format string, args ...any) {
 func TestRecordLeavesOutOtherProgramsOutput(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("SPOTEXEC_STATE_DIR", state)
-	r := newRecorder(nil, "")
+	r := newRecorder(nil, "", nil)
 	quiet, _ := ui.New(ui.ModeQuiet, os.Stderr, "")
 	base := &captureWarn{Reporter: quiet}
-	p, rep := r.part(base, "", "go test -json ./...")
+	p, rep := r.part(base, "", "go test -json ./...", "go test -json ./...")
 	// What RTK printed is shown, never recorded.
 	rep.Warn("RTK_FILTER", "rtk pipe -f %s failed (%v%s); the output below is unfiltered", "go-test", errors.New("exit status 1"), outputText(": --- FAIL: TestSecret"))
 	// A failed bootstrap's log lines are the project's output.
@@ -428,11 +555,11 @@ func TestRecordLeavesOutOtherProgramsOutput(t *testing.T) {
 func TestRecordWideCaps(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("SPOTEXEC_STATE_DIR", state)
-	r := newRecorder(nil, "t")
+	r := newRecorder(nil, "t", nil)
 	base, _ := ui.New(ui.ModeQuiet, os.Stderr, "")
 	var parts []*recordPart
 	for i := 0; i < 10; i++ {
-		p, rep := r.part(base, fmt.Sprint(i), "true")
+		p, rep := r.part(base, fmt.Sprint(i), "true", "true")
 		parts = append(parts, p)
 		for j := 0; j < recordWarnMax; j++ {
 			rep.Warn("W", "w")
