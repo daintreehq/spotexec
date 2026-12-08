@@ -115,7 +115,7 @@ func TestFullRunnerIsNotHeldForCPU(t *testing.T) {
 	}
 	over := a
 	over.Overflow = true
-	if s, b := cpuJob(t, root, over); s != nil || b.CPU == nil {
+	if s, b := cpuJob(t, root, over); s != nil || b.CPU == nil || b.CPU.CPUs != 8 || b.CPU.Load1 != 30 {
 		t.Fatalf("overflow beside preparing jobs at load 30: %+v, want held back for CPU", b)
 	}
 	setLoad(2)
@@ -169,7 +169,7 @@ func TestWaitingJobTimesOutOnCPU(t *testing.T) {
 			_ = env.Unmarshal(&w)
 		}
 	}
-	if w.CPU == nil || w.CPU.Load1 != 30.4 {
+	if w.CPU == nil || w.CPU.Load1 != 30.4 || w.CPU.CPUs != 8 || w.CPU.Limit != 1.5 {
 		t.Fatalf("waiting notice %+v", w)
 	}
 }

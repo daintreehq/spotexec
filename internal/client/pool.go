@@ -112,9 +112,10 @@ type note struct {
 // requirements (it then idles out, and replacements launch for waiting
 // demand).
 // cpuHeldFor is how long a CPU hold a probe saw counts once no probe has
-// seen it again: the load average falls over a minute or so, so slots
-// that free on the VM meanwhile don't lift the hold.
-var cpuHeldFor = time.Minute
+// seen it again. A job waiting on the VM probes it every few seconds, so a
+// VM that stays hot stays held; a sample that no probe renews (the VM
+// cooled, or filled, and answers only as full) soon stops counting.
+var cpuHeldFor = 15 * time.Second
 
 // cpuHeld reports whether the load a probe saw recently holds r's jobs
 // back (its max_cpu_pressure): a VM whose CPUs are oversubscribed, where
@@ -801,7 +802,7 @@ func (p *Pool) observeBusy(ctx context.Context, id string, o Outcome, launchedAt
 				n.BootFailedAt = now
 			}
 		case OutBooting:
-			n.BusyUntil = now.Add(2 * time.Second)
+			n.BusyUntil, n.BusyCPU = now.Add(2*time.Second), false
 			n.Failures, n.Reached = 0, now
 			if !n.Ready {
 				n.BootSeenAt = now
@@ -819,7 +820,7 @@ func (p *Pool) observeBusy(ctx context.Context, id string, o Outcome, launchedAt
 			n.Failures++
 			young := time.Since(launchedAt) < p.R.BootTimeout.Duration
 			if young || n.Failures < 2 {
-				n.BusyUntil = now.Add(3 * time.Second)
+				n.BusyUntil, n.BusyCPU = now.Add(3*time.Second), false // a cooldown for every job
 			} else {
 				n.SuspectUntil = now.Add(suspectFor)
 			}
@@ -1665,7 +1666,7 @@ func (p *Pool) briefWait(st *poolState, d *LaunchDecision, demand int, whole []i
 		// (a failed probe's cooldown leaves Failures set), and only
 		// briefly: a VM still reported full by then is full with another
 		// machine's jobs.
-		if v := s.VMs[in.ID]; v != nil && now.Before(n.BusyUntil) && n.Failures == 0 && !v.LastEnd.IsZero() && now.Sub(v.LastEnd) < justFreedFor &&
+		if v := s.VMs[in.ID]; v != nil && now.Before(n.BusyUntil) && !n.BusyCPU && n.Failures == 0 && !v.LastEnd.IsZero() && now.Sub(v.LastEnd) < justFreedFor &&
 			unc == 0 && firm < s.units(p.R, in.ID) {
 			return true
 		}

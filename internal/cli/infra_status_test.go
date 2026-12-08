@@ -401,6 +401,9 @@ func TestStatusMarksCPUHeldVM(t *testing.T) {
 	if err := json.Unmarshal(js.Bytes(), &doc); err != nil {
 		t.Fatal(err)
 	}
+	if len(doc.Runners) != len(rows) {
+		t.Fatalf("%d rows in JSON, want %d", len(doc.Runners), len(rows))
+	}
 	for i, r := range doc.Runners {
 		if c := r.CPUHeld; (c != nil) != (i == 0) || (c != nil && (c.Load1 != 30.4 || c.CPUs != 8 || c.Limit != 1.5)) {
 			t.Fatalf("%s: cpu_held %+v", r.Name, c)

@@ -3,6 +3,7 @@ package protocol
 import (
 	"encoding/json"
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -37,6 +38,9 @@ func TestCPUFieldsAbsentFromOlderPeers(t *testing.T) {
 	var a Acquire
 	if err := json.Unmarshal([]byte(`{"repo_id":"r","max_slots":2}`), &a); err != nil || a.MaxCPUPressure != 0 {
 		t.Fatalf("%+v %v", a, err)
+	}
+	if out, _ := json.Marshal(Acquire{RepoID: "r", MaxCPUPressure: 1.5}); !strings.Contains(string(out), `"max_cpu_pressure":1.5`) {
+		t.Fatalf("acquire sent without its limit: %s", out)
 	}
 	var b Busy
 	if err := json.Unmarshal([]byte(`{"holders":[]}`), &b); err != nil || b.CPU != nil {
