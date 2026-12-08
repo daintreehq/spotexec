@@ -72,6 +72,28 @@ Compute-optimized instance types such as c6a and c7a have 2 GB of memory per vCP
 
 Jobs sharing a VM share its CPUs, so a job runs on every CPU the others leave idle, and a container sees all of the VM's CPUs. Tools that size themselves by core count (Vitest through Node's `os.availableParallelism()`, Go's `GOMAXPROCS`, `make -j$(nproc)`) start a worker per vCPU in every job, and with four jobs on a VM that is four times the workers, each holding its own memory. Give them `$SPOTEXEC_CPUS`, the job's fair share, instead: `--maxWorkers=$SPOTEXEC_CPUS`, `make -j$SPOTEXEC_CPUS`, `GOMAXPROCS=$SPOTEXEC_CPUS`. A job alone on the VM still borrows idle CPUs through a tool's own threads and the processes it spawns; for a run that should spread its workers across the whole VM, use `--exclusive`. Timing-sensitive work that needs a fixed block of CPUs can set [`cpu_pinning = true`](environments.md#settings).
 
+When wiring `$SPOTEXEC_CPUS` into every tool is easy to miss, set `cpu_env = true` at the top of `.spotexec.toml`. A job sharing its VM then gets the common worker-count variables set to its share, for its commands, `[setup]` and the dependency install:
+
+| Variable | What reads it |
+| --- | --- |
+| `OMP_NUM_THREADS` | GNU `nproc` (which prints it, so `make -j$(nproc)` follows), OpenMP and OpenBLAS; BusyBox's `nproc`, as on Alpine, ignores it |
+| `GOMAXPROCS` | Go programs, including `go test` binaries |
+| `CARGO_BUILD_JOBS` | Cargo's parallel `rustc` jobs |
+| `PYTEST_XDIST_AUTO_NUM_WORKERS` | pytest-xdist's `-n auto` |
+| `VITEST_MAX_WORKERS` | Vitest 4 |
+| `VITEST_MAX_THREADS`, `VITEST_MAX_FORKS` | Vitest 1-3, each with its `VITEST_MIN_*` set to 1, since Vitest 1 and 2 refuse a maximum below their default minimum |
+
+On an 8-vCPU VM with `max_slots = 4`:
+
+```console
+$ sx -- 'echo cpus=$SPOTEXEC_CPUS nproc=$(nproc)'
+cpus=2 nproc=2
+$ sx --exclusive -- 'echo cpus=$SPOTEXEC_CPUS nproc=$(nproc)'
+cpus=8 nproc=8
+```
+
+A variable that `[env]` or `env_allow` sets keeps that value (for a Vitest pair, setting either half keeps both), so a project can still choose its own count; with a local fallback, so does one set in your shell. A runner's own login environment is overridden, since spotexec can't see it. An `--exclusive` run, a runner with one slot, and a single part of a local fallback get none of them, so their tools see every CPU. These are defaults for tools, not a limit: a job alone on a shared VM still sizes its pools to its share, and borrows idle CPUs only through what else it runs, so use `--exclusive` for a run that should spread across the whole VM. Vitest reads its variables over its config file and its flags, so with `cpu_env` a project's `maxWorkers: 6` (or `--maxWorkers`, `minWorkers`) gives way to the share unless `[env]` sets the variable. Some tools read no variable, so Jest (`--maxWorkers`), Playwright (`--workers`) and anything else sized from Node's `os.availableParallelism()` still need `$SPOTEXEC_CPUS` passed by hand. `MAKEFLAGS` and `CMAKE_BUILD_PARALLEL_LEVEL` aren't set, because they would turn on parallel builds that run serially by default.
+
 ### Run the whole suite on one warm VM, not sharded like CI
 
 CI shards a suite because every CI job starts on a fresh machine anyway. On spotexec, a warm VM is the cheap part: each extra VM costs a cold start (boot, image, dependency restore, sync and setup) and then bills its idle timeout. Run the whole suite as one `exclusive` task, and let the test runner spread across all of the VM's CPUs:
